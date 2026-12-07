@@ -120,13 +120,23 @@ async function check(token) {
   show("Speed", live.speed != null ? `${live.speed} km/h` : null);
   show("Battery", live.battery != null ? `${live.battery}%` : "not reported");
   show("Cellular", live.simReady === false ? "No SIM" : `${live.signal ?? "—"}${live.gsmCsq != null ? ` (CSQ ${live.gsmCsq})` : ""}`);
+  if (live.geofence) {
+    const g = live.geofence;
+    show("Safe zones", `${g.state}${g.zone ? ` (${g.zone}${g.distanceM != null ? `, ${g.distanceM} m outside` : ""})` : ""}`);
+  }
+  if (live.diag?.bootOnlineMs != null) {
+    show("Online after", `${(live.diag.bootOnlineMs / 1000).toFixed(1)} s from boot, ${((live.diag.linkOnlineMs ?? 0) / 1000).toFixed(1)} s from Wi-Fi link`);
+  }
 
   const { data: history } = await read(`${base}/history`, token).catch(() => ({ data: null }));
   const count = history ? Object.keys(history).length : 0;
   show("History", `${count} point${count === 1 ? "" : "s"}`);
 
   const { data: sos } = await read(`${base}/sos_alert`, token).catch(() => ({ data: null }));
-  show("SOS", sos?.active ? `ACTIVE (${sos.stage || "triggered"})` : "none");
+  show("SOS", sos?.active ? `ACTIVE (${sos.stage || "triggered"}${sos.callState ? `, call ${sos.callState}` : ""})` : "none");
+  if (sos?.callState && !sos.active) {
+    show("Last SOS call", `${sos.callState}${sos.callDurationSec != null ? ` (${sos.callDurationSec} s)` : ""}`);
+  }
 }
 
 async function main() {

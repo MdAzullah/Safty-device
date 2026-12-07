@@ -23,7 +23,7 @@ firmware/            ESP-IDF project (ESP32 + A9G)
   certs/             extra TLS root certificate for Firebase
 website/             static dashboard (HTML/CSS/ES modules, no build step)
 tools/               check-device.mjs (device status from Firebase)
-docs/                PROJECT_CONTEXT, ARCHITECTURE, TASKS, CHANGELOG
+docs/                PROJECT_CONTEXT, ARCHITECTURE, TASKS, CHANGELOG, CAPABILITY_REPORT, IMPLEMENTATION_PLAN, PROJECT_STATUS, TEST_REPORT
 USER_GUIDE.md        wiring, Firebase setup and rules, end-to-end test checklist
 AGENTS.md, CLAUDE.md instructions for AI coding agents
 ```
@@ -44,7 +44,7 @@ AGENTS.md, CLAUDE.md instructions for AI coding agents
 Create a Realtime Database, register a Web App, enable **Email/Password** sign-in, and create a guardian user. Publish database rules (development example in [`USER_GUIDE.md`](USER_GUIDE.md) §4). Data paths and formats: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#firebase-data-model).
 
 ### 2. Firmware
-1. Wire the hardware ([`USER_GUIDE.md`](USER_GUIDE.md) §2): A9G TX/RX ↔ GPIO 16/17, SOS button GPIO 4 → GND, LED GPIO 2, buzzer GPIO 5, common GND.
+1. Wire the hardware ([`USER_GUIDE.md`](USER_GUIDE.md) §2): A9G TX/RX ↔ GPIO 16/17, SOS button GPIO 4 → GND, LED GPIO 2, buzzer GPIO 23, common GND.
 2. Create `firmware/include/pins_config.local.h` (git-ignored):
    ```c
    #pragma once
@@ -117,5 +117,9 @@ Current development rules let the device write **without authentication** and le
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — firmware tasks, SOS flow, Firebase schema, website modules, security model
 - [`docs/TASKS.md`](docs/TASKS.md) — verified/unverified work, known issues, backlog
 - [`docs/CHANGELOG.md`](docs/CHANGELOG.md) — changes by version
+- [`docs/CAPABILITY_REPORT.md`](docs/CAPABILITY_REPORT.md) — verified A9G/ESP32 capabilities and hardware limits
+- [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) — hybrid location plan (phases, approvals)
+- [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) — phase status, what is verified and pending
+- [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md) — measured test results
 - [`USER_GUIDE.md`](USER_GUIDE.md) — hardware, Firebase, end-to-end tests
 - [`website/README.md`](website/README.md) — dashboard-specific notes

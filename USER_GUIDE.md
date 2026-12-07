@@ -10,7 +10,9 @@ This guide explains how to assemble and configure the ESP32/A9G tracker, connect
 2. The ESP32 sends current location and metrics to Firebase over its configured Wi-Fi connection using HTTPS.
 3. The website reads the Firebase device data and shows the child's location, recent history, and SOS alerts.
 4. A guardian can choose **My Location** in the website. The browser asks for location permission and shows a parent marker. If signed into Firebase, the browser also saves this location to the guardian's own UID path.
-5. When the hardware SOS button is pressed, firmware attempts fresh GPS, sends an SMS/call through A9G, and publishes the SOS state when Wi-Fi is available.
+5. When the hardware SOS button is pressed, the firmware publishes the alert (when Wi-Fi is available), texts the first guardian with the current or last known location, calls them, follows the call (ringing, answered, ended) and calls the second guardian if nobody answers. The buzzer sounds until a guardian answers.
+6. A guardian can draw **safe zones** on the dashboard. The device checks every GPS fix against them; when it leaves all zones it texts the first guardian and the dashboard shows an alert.
+7. The dashboard shows the name of the place (street, area, city) next to the coordinates, using OpenStreetMap Nominatim.
 
 The A9G cellular data HTTP path is not used for Firebase writes in the current firmware. Cellular-only cloud reporting is not available until that transport is implemented and validated.
 
@@ -33,10 +35,30 @@ Firmware configuration is in `firmware/include/pins_config.h`:
 | ESP32 UART2 RX | 16 | Connect to A9G UART TX |
 | SOS button | 4 | Button between GPIO 4 and GND; input uses internal pull-up |
 | Status LED | 2 | LED through a suitable series resistor, or compatible board LED |
-| Buzzer | 5 | Use a driver if buzzer current exceeds safe GPIO output |
+| Buzzer | 23 (D23) | Active buzzer by default; set `BUZZER_PASSIVE 1` for a passive buzzer/piezo. Use a transistor driver if the buzzer draws more than ~12 mA |
 | Ground | GND | ESP32 and A9G grounds must be common |
 
 **Power and logic-level precautions:** verify the exact A9G carrier-board supply and UART logic-level requirements from its documentation before connecting it. The radio has high current bursts; do not power it from the ESP32 3.3 V pin unless the module/carrier documentation explicitly permits it. Use a properly rated supply and compatible level shifting where required. Disconnect power before changing wiring. Incorrect voltage or reversed UART wiring can damage hardware.
+
+### Buzzer sounds
+
+Every pattern is defined in `firmware/src/buzzer.c`. A status beep never interrupts an SOS sound. Set `SOS_SILENT 1` in `pins_config.local.h` for a discreet SOS without any buzzer.
+
+| Sound | Meaning |
+|---|---|
+| 1 short beep | Modem ready (boot finished) |
+| 2 quick rising chirps | Connected to the dashboard (first upload after power-on or Wi-Fi reconnect) |
+| 1 long low beep | Wi-Fi connection lost |
+| 3 short beeps | First GPS fix since power-on |
+| 2 long beeps | A9G modem not responding |
+| Long beep, then repeating "beep-beep … pause" | SOS accepted; repeats while the SMS is sent and the guardian's phone rings |
+| 1 beep, then silence | Guardian answered the SOS call (silent so the guardian can listen) |
+| 3 falling beeps | SOS call ended after being answered |
+| 3 slow long beeps | Nobody answered, or the call failed |
+| 2 double chirps | Left the safe zones (only with `GEOFENCE_BUZZER 1`; off by default) |
+| "beep-beep-beeeep" (falling) | Battery at or below 20 % and not charging; repeats every 5 min (every 2 min at 10 %) |
+
+An active buzzer sounds by itself on DC and plays these as rhythms; a passive buzzer needs `BUZZER_PASSIVE 1` (PWM tone) and then also changes pitch. If a passive buzzer only clicks, that setting is missing.
 
 ### SIM/GPS checks
 
@@ -112,7 +134,10 @@ The Firebase Web App API key identifies the public Web App; it is not an Admin c
 ```text
 /devices/beacon-01/live       Latest telemetry object, replaced with PUT
 /devices/beacon-01/history    Telemetry entries, appended with POST
-/devices/beacon-01/sos_alert  SOS state object, replaced with PUT
+/devices/beacon-01/sos_alert  SOS state object, replaced with PUT, then PATCHed with call progress
+/devices/beacon-01/geofences  Safe zones, written by the dashboard, read by the device
+/devices/beacon-01/geofence_alert   Current "left the safe zones" alert
+/devices/beacon-01/geofence_events  Leave/return log
 /guardians/<auth-uid>/location Guardian browser location (only after consent)
 ```
 
@@ -130,7 +155,10 @@ The signed-in guardian's location is stored at `/guardians/<UID>/location`, and 
     "devices": {
       "beacon-01": {
         ".read": "auth != null",
-        ".write": true
+        ".write": true,
+        "geofences": {
+          ".read": true
+        }
       }
     },
     "guardians": {
@@ -145,6 +173,56 @@ The signed-in guardian's location is stored at `/guardians/<UID>/location`, and 
   }
 }
 ```
+
+**Safe zones:** the device downloads `devices/beacon-01/geofences` without signing in, so that path needs `".read": true` (shown above). This makes the zone centres (for example the home location) readable by anyone who knows the database URL. Without it, the device logs `GET geofences -> 401`, reports the zones as unavailable, and only the open dashboard checks them (no SMS). The secure fix is device authentication (`docs/TASKS.md` S2).
+
+### Secure setup: device sign-in and guardian-only access (firmware 1.6+)
+
+Firmware 1.6 can sign in as its own Firebase user and send that identity with every request. With the rules below, only the device and the guardians you list can read or write the device data, and the device can read its safe zones and Wi-Fi places without any public rule.
+
+1. **Firebase Console → Authentication → Users → Add user**: create an account for the device (for example `beacon-01@<your-domain>` with a long random password). Note its **User UID**. Note the UID of each guardian account too.
+2. **Authentication → Settings → User actions**: turn **off** "Enable create (sign-up)" so strangers cannot make accounts.
+3. **Realtime Database → Data**: add
+   ```
+   acl
+     beacon-01
+       device: "<device UID>"
+       guardians
+         <guardian UID>: true
+   ```
+4. In `firmware/include/pins_config.local.h` (git-ignored) add:
+   ```c
+   #define DEVICE_AUTH_EMAIL "beacon-01@<your-domain>"
+   #define DEVICE_AUTH_PASSWORD "<the device password>"
+   ```
+   Build and flash. The serial log must show `Device signed in to Firebase`.
+5. Only then publish these rules (Realtime Database → Rules):
+   ```json
+   {
+     "rules": {
+       "acl": { ".read": false, ".write": false },
+       "devices": {
+         "beacon-01": {
+           ".read": "auth != null && (root.child('acl/beacon-01/guardians/' + auth.uid).val() === true || root.child('acl/beacon-01/device').val() === auth.uid)",
+           ".write": "auth != null && (root.child('acl/beacon-01/guardians/' + auth.uid).val() === true || root.child('acl/beacon-01/device').val() === auth.uid)"
+         }
+       },
+       "guardians": {
+         "$uid": {
+           ".read": "auth != null && auth.uid === $uid",
+           ".write": "auth != null && auth.uid === $uid"
+         }
+       }
+     }
+   }
+   ```
+   The `acl` list can only be changed in the Firebase console. Remove the old public `geofences` read rule; it is no longer needed.
+
+Unverified until done on your project: the device sign-in uses `identitytoolkit.googleapis.com` / `securetoken.googleapis.com` over TLS with the certificate bundle; if the log shows a certificate error there, add the Google Trust Services roots to `firmware/certs/firebase_extra_roots.pem` (see `docs/TASKS.md` S6). The device password is stored in flash; enable flash encryption on production boards.
+
+### History retention
+
+Dashboard → Settings → **Keep location history** (7, 30, 90, 365 days or forever, stored at `devices/beacon-01/settings/historyDays`, default 30). Older points are deleted when a guardian opens the dashboard; **Delete all location history** removes every point.
 
 Test rules with Firebase Rules Playground or the Emulator before deploying. Configure a history retention process: POST creates additional records, and unlimited history increases database size and read cost. Website rendering is capped to the most recent 50 points.
 
@@ -172,10 +250,28 @@ Perform tests in a safe place with an authorized SIM/contact:
 4. **GPS:** take the device outdoors, wait for a valid fix, and check logged latitude/longitude are plausible for the device's physical location.
 5. **Cloud live record:** confirm `/devices/beacon-01/live` changes in Firebase. Website should show matching coordinates and recent time and show Online while fresh timestamps arrive.
 6. **History:** confirm new children appear under `/devices/beacon-01/history` and the website trail/recent-location list updates.
-7. **SOS:** with consent, hold the physical button for 1 second (a short tap must not trigger) and verify location attempt, SMS/call behavior, Firebase SOS state, website banner, and acknowledge reset. Test separately with GPS unavailable and network unavailable.
-8. **Security:** test rules as signed-out, wrong guardian, correct guardian, and device. Do not leave test-mode rules enabled.
+7. **SOS:** with consent, hold the physical button for 1 second (a short tap must not trigger). Check, with timestamps from the serial log (`CALLING GUARDIAN 1 (… ms after SOS)`):
+   - the SMS arrives as one message with a map link, and the call follows;
+   - the buzzer repeats until you answer, gives one beep when you answer, and three falling beeps when you hang up;
+   - the website banner moves through "Calling", "Ringing", "Answered" and "Call answered by guardian 1 (… s)";
+   - not answering: after 45 s the device hangs up, calls `PARENT_NUMBER_2` if set, and plays three slow long beeps;
+   - if the log says `status not reported by modem`, this A9G does not answer `AT+CLCC`; the device then keeps SOS mode for 25 s per call as before.
+   Test separately with GPS unavailable and network unavailable.
+8. **Safe zones:** add a small zone (for example 100 m) around the device on the dashboard. Within a minute the panel should say "Inside …" (reported by the device). Carry the device out of the zone: after two fixes outside it the first guardian receives "… left safe zone …" by SMS and the dashboard shows the amber banner (once the device is back on Wi-Fi if it lost it). Returning sends "… is back inside …".
+9. **Place names:** the Location panel shows "Near …" under the coordinates; clicking a row in Location history shows its place and highlights it on the map.
+10. **Zone shapes:** add a **Circle** and resize it by dragging the square handle on its edge; add a **Custom shape** by clicking 4–5 corners around a building or street block and save. Check the device log shows `2 safe zone(s) loaded` and that leaving the custom shape alerts like a circle.
+11. **History:** the map shows only the last 24 h of path. Choose **Yesterday** or a date in Location history: that day's path appears with "Showing …" on the map; **Back to live** returns.
+12. **Security:** test rules as signed-out, wrong guardian, correct guardian, and device. Do not leave test-mode rules enabled.
 
 Never use only the website's **Simulate SOS** button to claim hardware SMS/call works; that button only creates a browser-side demo event.
+
+### Indoor places (Wi-Fi)
+
+GPS cannot work indoors, so the tracker also recognises places you record from the Wi-Fi networks around them. On the dashboard: **Indoor places (Wi-Fi) → Record place**, keep the device at the place, give it a name and choose its position (the device's GPS if it has a fresh fix, otherwise drag the pin on the map). The dashboard collects 3–4 Wi-Fi scans (about a minute) and saves the place. Record big places in more than one spot (for example two rooms) with the same name. Indoors the dashboard then shows "At Home" (confident) or "Near Home", or nothing if the match is unsure. For the device itself to recognise places (offline, and in the SOS SMS) it must be allowed to read `devices/beacon-01/places`; until device authentication exists that would need a public read rule (it would expose the recorded networks and positions), so by default the dashboard does the matching.
+
+### Developer mode (development builds)
+
+Settings (gear icon) → **Developer mode** adds a `</>` icon that opens the **Device check** page (`developer.html`). It explains in plain words: an overall verdict ("Everything is working" or what needs attention and what to do), the six steps from satellites to your screen (tap one for an explanation), whether SOS is ready (SIM, network, signal, location) with a timeline of the last SOS and the network's reason when a call ends, location quality, connection speed, battery and device health. Technical values and raw records are folded away at the bottom. The setting is remembered per browser. For production set `features.developerMode: false` in `website/js/config.js`; the option and the page are then disabled.
 
 ## 7. Troubleshooting
 
@@ -187,8 +283,11 @@ Never use only the website's **Simulate SOS** button to claim hardware SMS/call 
 | Firebase permission denied | Sign in; check Email/Password is enabled, Web App config is complete, database URL is correct, and rules allow this account/device path. |
 | No cloud records | Confirm Wi-Fi credentials, 2.4 GHz access, router internet, serial Wi-Fi IP log, Firebase URL, TLS certificate bundle/build config, and database rules. Current cloud upload does not use A9G cellular data. |
 | Serial log shows `No matching trusted root certificate found` and `PUT live failed: ESP_ERR_HTTP_CONNECT` | Firebase's chain ends at "GlobalSign Root CA", which ESP-IDF v6 no longer ships. The root is added from `firmware/certs/firebase_extra_roots.pem` (`CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE`); keep that setting enabled, and update the file if Google changes its chain or before the root expires (Jan 2028). |
-| GPS stays unavailable | Test outdoors, check antenna/connection and A9G power, wait for cold-start fix, inspect A9G UART logs. |
+| GPS stays unavailable | The dashboard's GNSS line and the serial log (`GPS no fix: … in view …, signal … dB-Hz`) say why. 0 in view: antenna on the wrong connector or no sky view (indoors the A9G saw none; outdoors it fixed in seconds). Weak signal (< 28 dB-Hz): move the antenna to open sky, ceramic side up. A cold start can take a few minutes. |
 | SMS/call fails | Verify SIM service, antenna, balance/plan, number format, country code, network registration, and power supply stability. |
+| Safe zones say "the device cannot read the zones" | The rules deny `GET geofences` (serial: `GET geofences -> 401`). Add the `geofences` `.read` rule above, or accept dashboard-only checking. |
+| No place name under the coordinates | The browser could not reach `nominatim.openstreetmap.org` (offline, blocked, or rate-limited). Coordinates still work; names return on the next movement. |
+| Buzzer silent or only clicks | Check wiring to GPIO 23 and ground; a passive buzzer needs `BUZZER_PASSIVE 1`; `SOS_SILENT 1` mutes SOS sounds. |
 | Parent marker not saved to another session | Use HTTPS or localhost, allow location permission, sign into the same Firebase user on both sessions, and inspect `/guardians/<UID>/location` rules/data. |
 
 ## 8. Privacy and maintenance

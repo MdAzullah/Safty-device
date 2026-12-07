@@ -2,6 +2,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
@@ -19,15 +20,21 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "nvs.h"
 
+#include "buzzer.h"
 #include "device_state.h"
+#include "geofence.h"
+#include "location_engine.h"
+#include "net_locator.h"
+#include "wifi_locator.h"
 #include "pins_config.h"
 
 static const char *TAG = "CLOUD";
 
 #define CLOUD_TASK_STACK 8192
 #define CLOUD_TASK_PRIORITY 4
-#define CLOUD_QUEUE_LEN 4
+#define CLOUD_QUEUE_LEN 8
 
 // =========================================================
 // SOS MESSAGES
@@ -42,11 +49,10 @@ typedef enum
 typedef struct
 {
     sos_msg_type_t type;
+    sos_report_t report;        // SOS_MSG_UPDATE
     sos_location_source_t source;
     double lat;
     double lon;
-    bool sms_sent;
-    bool call_started;
     char event_id[12];
 } sos_msg_t;
 
@@ -74,11 +80,41 @@ static volatile int64_t s_wifi_next_attempt_ms = 0;
 static volatile uint32_t s_wifi_backoff_ms = WIFI_RECONNECT_MIN_BACKOFF_MS;
 static volatile uint32_t s_wifi_reconnects = 0;
 
+// Wi-Fi channel remembered in NVS: connecting on a known channel skips the
+// all-channel scan. Cleared when the access point is not found there.
+static uint8_t s_cached_channel = 0;
+static volatile bool s_clear_cached_channel = false;
+
+// Connection timing, reported in diag (milliseconds)
+static int64_t s_boot_online_ms = -1;   // boot -> first upload
+static int64_t s_link_online_ms = -1;   // Wi-Fi link -> first upload, last connection
+
 static esp_http_client_handle_t s_http = NULL;
+
+// Response body of a GET (safe zones, Wi-Fi places); other requests are
+// silent.
+static char s_response[8192];
+static size_t s_response_len = 0;
+static bool s_response_overflow = false;
 
 // Upload statistics, reported in /live for diagnostics
 static uint32_t s_uploads_ok = 0;
 static uint32_t s_uploads_failed = 0;
+
+// HTTP status of the last request (-1 transport error)
+static int s_last_status = 0;
+
+// Device sign-in (Firebase Authentication). The refresh token survives
+// reboots in NVS; the ID token is renewed before it expires.
+static char s_id_token[1400] = "";
+static char s_refresh_token[600] = "";
+static int64_t s_token_expiry_ms = 0;
+static int64_t s_auth_next_try_ms = 0;
+static uint32_t s_auth_backoff_ms = 60000;
+static bool s_auth_announced = false;
+
+// Current adaptive heartbeat interval (reported as heartbeatSec)
+static volatile uint32_t s_interval_ms = CLOUD_INTERVAL_MOVING_MS;
 
 // =========================================================
 // JSON BUILDER
@@ -217,13 +253,38 @@ static const char *cellular_label(const device_state_t *s)
     {
         if (strncmp(s->sim_status, "SIM PIN", 7) == 0 || strncmp(s->sim_status, "SIM PUK", 7) == 0)
             return "SIM locked";
-        if (strcmp(s->sim_status, "NOT INSERTED") == 0 || s->sim_status[0] == '\0')
+        // A9G answers "+CPIN:NO SIM"; CME error 10 is mapped to "NOT INSERTED".
+        if (strcmp(s->sim_status, "NOT INSERTED") == 0 || strcmp(s->sim_status, "NO SIM") == 0 ||
+            s->sim_status[0] == '\0')
             return "No SIM";
         return "SIM error";
     }
     if (!s->gsm_registered)
         return "Searching";
     return csq_label(s->gsm_csq);
+}
+
+static const char *sos_call_name(sos_call_state_t state)
+{
+    switch (state)
+    {
+        case SOS_CALL_DIALING:
+            return "dialing";
+        case SOS_CALL_RINGING:
+            return "ringing";
+        case SOS_CALL_ANSWERED:
+            return "answered";
+        case SOS_CALL_ENDED:
+            return "ended";
+        case SOS_CALL_NO_ANSWER:
+            return "no_answer";
+        case SOS_CALL_FAILED:
+            return "failed";
+        case SOS_CALL_UNCONFIRMED:
+            return "unconfirmed";
+        default:
+            return "none";
+    }
 }
 
 static const char *sos_source_name(sos_location_source_t source)
@@ -311,6 +372,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         ESP_LOGW(TAG, "Wi-Fi %s (reason %d). Retrying in %lu ms.",
                  s_wifi_connected ? "disconnected" : "connect failed", event->reason,
                  (unsigned long)s_wifi_backoff_ms);
+        if (s_cached_channel != 0 && event->reason == WIFI_REASON_NO_AP_FOUND)
+        {
+            s_clear_cached_channel = true; // the AP may have changed channel
+        }
         s_wifi_connecting = false;
         s_wifi_associated = false;
         s_wifi_connected = false;
@@ -331,6 +396,41 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         s_wifi_connected = false;
         s_wifi_assoc_ms = device_uptime_ms(); // DHCP grace period starts now
         device_state_set_wifi(false, 0);
+    }
+}
+
+static uint8_t wifi_load_channel(void)
+{
+    nvs_handle_t nvs;
+    uint8_t channel = 0;
+    if (nvs_open("wifi", NVS_READONLY, &nvs) == ESP_OK)
+    {
+        nvs_get_u8(nvs, "channel", &channel);
+        nvs_close(nvs);
+    }
+    return (channel >= 1 && channel <= 14) ? channel : 0;
+}
+
+static void wifi_save_channel(uint8_t channel)
+{
+    nvs_handle_t nvs;
+    if (nvs_open("wifi", NVS_READWRITE, &nvs) == ESP_OK)
+    {
+        nvs_set_u8(nvs, "channel", channel);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+}
+
+// After connecting: remember the access point's channel for the next boot.
+static void wifi_remember_channel(void)
+{
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.primary != s_cached_channel)
+    {
+        s_cached_channel = ap.primary;
+        wifi_save_channel(ap.primary);
+        ESP_LOGI(TAG, "Wi-Fi channel %u remembered for faster connects", ap.primary);
     }
 }
 
@@ -365,6 +465,9 @@ static void wifi_init(void)
         },
     };
 
+    s_cached_channel = wifi_load_channel();
+    wifi_config.sta.channel = s_cached_channel;
+
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
@@ -375,8 +478,8 @@ static void wifi_init(void)
     esp_netif_sntp_init(&sntp_config);
 
     s_wifi_configured = true;
-    ESP_LOGI(TAG, "Wi-Fi station started for SSID \"%s\" (power save %s)",
-             WIFI_SSID, WIFI_POWER_SAVE ? "on" : "off");
+    ESP_LOGI(TAG, "Wi-Fi station started for SSID \"%s\" (power save %s, channel %s)",
+             WIFI_SSID, WIFI_POWER_SAVE ? "on" : "off", s_cached_channel ? "cached" : "scan");
 }
 
 // Called every loop of the cloud task while there is no IP address.
@@ -396,6 +499,20 @@ static void wifi_supervise(int64_t now)
 
     if (!s_wifi_connecting && now >= s_wifi_next_attempt_ms)
     {
+        if (s_clear_cached_channel)
+        {
+            s_clear_cached_channel = false;
+            s_cached_channel = 0;
+            wifi_save_channel(0);
+            wifi_config_t config;
+            if (esp_wifi_get_config(WIFI_IF_STA, &config) == ESP_OK)
+            {
+                config.sta.channel = 0;
+                esp_wifi_set_config(WIFI_IF_STA, &config);
+            }
+            ESP_LOGW(TAG, "Access point not found on the cached channel; scanning all channels.");
+        }
+
         s_wifi_connecting = true;
         s_wifi_reconnects++;
         if (esp_wifi_connect() != ESP_OK)
@@ -428,10 +545,27 @@ static void http_reset(void)
     }
 }
 
+static esp_err_t http_event(esp_http_client_event_t *event)
+{
+    if (event->event_id == HTTP_EVENT_ON_DATA && event->data_len > 0)
+    {
+        size_t room = sizeof(s_response) - 1 - s_response_len;
+        size_t n = (size_t)event->data_len < room ? (size_t)event->data_len : room;
+        if (n < (size_t)event->data_len)
+            s_response_overflow = true;
+        memcpy(s_response + s_response_len, event->data, n);
+        s_response_len += n;
+        s_response[s_response_len] = '\0';
+    }
+    return ESP_OK;
+}
+
 static const char *method_name(esp_http_client_method_t method)
 {
     switch (method)
     {
+        case HTTP_METHOD_GET:
+            return "GET";
         case HTTP_METHOD_PUT:
             return "PUT";
         case HTTP_METHOD_POST:
@@ -453,6 +587,7 @@ static int http_perform(esp_http_client_method_t method, const char *url,
             .url = url,
             .timeout_ms = CLOUD_HTTP_TIMEOUT_MS,
             .crt_bundle_attach = esp_crt_bundle_attach,
+            .event_handler = http_event,
         };
         s_http = esp_http_client_init(&config);
         if (s_http == NULL)
@@ -465,7 +600,11 @@ static int http_perform(esp_http_client_method_t method, const char *url,
 
     esp_http_client_set_method(s_http, method);
     esp_http_client_set_header(s_http, "Content-Type", "application/json");
-    esp_http_client_set_post_field(s_http, body, (int)strlen(body));
+    esp_http_client_set_post_field(s_http, body, body ? (int)strlen(body) : 0);
+
+    s_response_len = 0;
+    s_response_overflow = false;
+    s_response[0] = '\0';
 
     int64_t started = device_uptime_ms();
     esp_err_t err = esp_http_client_perform(s_http);
@@ -473,6 +612,16 @@ static int http_perform(esp_http_client_method_t method, const char *url,
 
     if (err != ESP_OK)
     {
+        // A 401 without a WWW-Authenticate header surfaces as an error
+        // (ESP_ERR_NOT_SUPPORTED) although the server answered; report the
+        // status so it is not retried as a broken connection.
+        int status = esp_http_client_get_status_code(s_http);
+        if (status == 401 || status == 403)
+        {
+            esp_http_client_close(s_http);
+            return status;
+        }
+
         ESP_LOGW(TAG, "%s transport error: %s (%lld ms)",
                  method_name(method), esp_err_to_name(err), *elapsed_ms);
         http_reset();
@@ -492,10 +641,14 @@ static bool cloud_request(esp_http_client_method_t method,
     if (!s_wifi_connected)
         return false;
 
-    char url[256];
+    static char url[1700];
     // print=silent: Firebase answers 204 without echoing the body.
-    int n = snprintf(url, sizeof(url), "%s/devices/%s%s%s.json?print=silent",
-                     CLOUD_API_BASE_URL, DEVICE_ID, node ? "/" : "", node ? node : "");
+    // A GET needs the body, so it is never silent.
+    bool authed = s_id_token[0] != '\0' && device_uptime_ms() < s_token_expiry_ms;
+    int n = snprintf(url, sizeof(url), "%s/devices/%s%s%s.json?%s%s%s",
+                     CLOUD_API_BASE_URL, DEVICE_ID, node ? "/" : "", node ? node : "",
+                     authed ? "auth=" : "", authed ? s_id_token : "",
+                     method == HTTP_METHOD_GET ? "" : (authed ? "&print=silent" : "print=silent"));
     if (n < 0 || (size_t)n >= sizeof(url))
     {
         ESP_LOGE(TAG, "URL too long for node %s", node ? node : "(root)");
@@ -510,6 +663,7 @@ static bool cloud_request(esp_http_client_method_t method,
     {
         status = http_perform(method, url, body, &elapsed);
     }
+    s_last_status = status;
 
     if (status >= 200 && status < 300)
     {
@@ -521,10 +675,16 @@ static bool cloud_request(esp_http_client_method_t method,
 
     s_uploads_failed++;
 
+    if ((status == 401 || status == 403) && authed)
+    {
+        s_token_expiry_ms = 0; // token rejected or expired early: renew it
+    }
+
     if (status == 401 || status == 403)
     {
-        ESP_LOGE(TAG, "%s %s -> %d: Firebase rules deny device writes to devices/%s",
-                 method_name(method), label, status, DEVICE_ID);
+        ESP_LOGE(TAG, "%s %s -> %d: Firebase rules deny device %s devices/%s",
+                 method_name(method), label, status,
+                 method == HTTP_METHOD_GET ? "reads of" : "writes to", DEVICE_ID);
     }
     else if (status > 0)
     {
@@ -545,15 +705,19 @@ static void add_live_fields(json_t *j, const device_state_t *s, int64_t now)
     json_str(j, "deviceName", DEVICE_NAME);
     json_str(j, "fw", FIRMWARE_VERSION);
     json_int(j, "uptimeSec", now / 1000);
-    json_int(j, "heartbeatSec", CLOUD_HEARTBEAT_MS / 1000);
+    json_int(j, "heartbeatSec", (s_interval_ms + 999) / 1000);
 
     // Network
     json_str(j, "network", "Wi-Fi");
     json_int(j, "wifiRssi", s->wifi_rssi);
 
-    // GPS — last known location is always reported; gpsFix says if it is current
+    // GPS — last known location is always reported; gpsFix says if it is
+    // current, `source` how it was obtained (measured now vs remembered).
     json_bool(j, "gpsEnabled", s->gps_enabled);
     json_bool(j, "gpsFix", fix_fresh);
+    if (s->has_location)
+        json_str(j, "source", fix_fresh ? "gnss" : "last_known");
+    json_bool(j, "moving", fix_fresh && s->speed_valid && s->speed_kmh >= MOTION_SPEED_KMH);
     if (s->has_location)
     {
         json_num(j, "lat", s->latitude, 7);
@@ -568,6 +732,35 @@ static void add_live_fields(json_t *j, const device_state_t *s, int64_t now)
         json_num(j, "course", s->course_deg, 0);
     if (s->satellites >= 0)
         json_int(j, "satellites", s->satellites);
+    if (s->sats_in_view >= 0)
+        json_int(j, "satsInView", s->sats_in_view);
+    if (fix_fresh && s->fix_dim >= 2)
+        json_str(j, "fixType", s->fix_dim == 3 ? "3D" : "2D");
+    if (s->has_location && s->accuracy_m > 0.0)
+        json_int(j, "accuracyM", (long long)(s->accuracy_m + 0.5));
+
+    // Per-system satellites (used/view) and signal strength
+    if (s->gnss_known)
+    {
+        static const char *const names[GNSS_SYSTEMS] = {"gps", "bds", "glo", "gal", "other"};
+        char key[16];
+        json_obj_begin(j, "gnss");
+        for (int i = 0; i < GNSS_SYSTEMS; i++)
+        {
+            if (s->gnss.view[i] <= 0 && s->gnss.used[i] <= 0)
+                continue;
+            snprintf(key, sizeof(key), "%sUsed", names[i]);
+            json_int(j, key, s->gnss.used[i]);
+            snprintf(key, sizeof(key), "%sView", names[i]);
+            json_int(j, key, s->gnss.view[i]);
+        }
+        json_int(j, "tracked", s->gnss.tracked);
+        if (s->gnss.snr_avg >= 0)
+            json_int(j, "snrAvg", s->gnss.snr_avg);
+        if (s->gnss.snr_max >= 0)
+            json_int(j, "snrMax", s->gnss.snr_max);
+        json_obj_end(j);
+    }
     if (s->hdop > 0.0)
         json_num(j, "hdop", s->hdop, 1);
 
@@ -578,6 +771,11 @@ static void add_live_fields(json_t *j, const device_state_t *s, int64_t now)
         json_null(j, "battery");
     if (s->battery_mv > 0)
         json_int(j, "batteryMv", s->battery_mv);
+    if (s->battery_external >= 0)
+        json_bool(j, "charging", s->battery_external == 1);
+    if (s->battery_absent)
+        json_bool(j, "noBattery", true);
+    json_bool(j, "batteryLow", s->battery_low);
 
     // Cellular
     json_bool(j, "modemOk", s->modem_responding);
@@ -591,6 +789,103 @@ static void add_live_fields(json_t *j, const device_state_t *s, int64_t now)
 
     json_bool(j, "sosActive", s->sos_active);
 
+    // Best position from the location engine: source, accuracy, age and
+    // whether it is measured now (fresh) or remembered.
+    {
+        loc_estimate_t est;
+        location_engine_get(&est);
+        if (est.source != LOC_SOURCE_NONE)
+        {
+            json_obj_begin(j, "location");
+            json_str(j, "source", location_source_name(est.source));
+            json_bool(j, "fresh", est.fresh);
+            json_num(j, "lat", est.lat, 7);
+            json_num(j, "lng", est.lon, 7);
+            json_int(j, "accuracyM", est.accuracy_m);
+            json_num(j, "confidence", est.confidence, 2);
+            json_int(j, "ageSec", est.age_sec);
+            if (est.speed_valid)
+                json_num(j, "speed", est.speed_kmh, 1);
+            if (est.course_deg >= 0.0)
+                json_num(j, "course", est.course_deg, 0);
+            if (est.place[0] != '\0')
+            {
+                json_str(j, "place", est.place);
+                json_bool(j, "exact", est.place_exact);
+            }
+            net_fix_t nf;
+            if (est.source == LOC_SOURCE_ONLINE && net_locator_get(&nf, NET_LOC_MAX_AGE_MS))
+                json_str(j, "via", nf.via_wifi ? "wifi" : "cell");
+            json_obj_end(j);
+        }
+    }
+
+    // Serving cell (for network positioning; not a position by itself)
+    if (s->cell_mcc > 0)
+    {
+        json_obj_begin(j, "cell");
+        json_int(j, "mcc", s->cell_mcc);
+        json_int(j, "mnc", s->cell_mnc);
+        json_int(j, "lac", s->cell_lac);
+        json_int(j, "cid", s->cell_cid);
+        json_obj_end(j);
+    }
+
+    // Nearby Wi-Fi (for indoor positioning) and the device's own match
+    {
+        static char scan[WIFI_SCAN_UPLOAD_APS * 24];
+        int64_t scan_age = 0;
+        int scan_count = 0;
+        if (wifi_locator_scan_string(scan, sizeof(scan), &scan_age, &scan_count))
+        {
+            json_obj_begin(j, "wifi");
+            json_str(j, "scan", scan);
+            json_int(j, "scanAgeSec", scan_age / 1000);
+            json_int(j, "count", scan_count);
+            json_str(j, "places", wifi_locator_places_state());
+            json_obj_end(j);
+        }
+        wifi_match_t m;
+        if (wifi_locator_get_match(&m, WIFI_SCAN_MAX_AGE_MS))
+        {
+            json_obj_begin(j, "wifiFix");
+            json_str(j, "place", m.place);
+            json_num(j, "lat", m.lat, 7);
+            json_num(j, "lng", m.lon, 7);
+            json_int(j, "accuracyM", m.accuracy_m);
+            json_num(j, "confidence", m.confidence, 2);
+            json_bool(j, "exact", m.exact);
+            json_obj_end(j);
+        }
+        // Online position (Geolocation API), whichever source is chosen
+        net_fix_t nf;
+        if (net_locator_get(&nf, NET_LOC_MAX_AGE_MS))
+        {
+            json_obj_begin(j, "netFix");
+            json_num(j, "lat", nf.lat, 7);
+            json_num(j, "lng", nf.lon, 7);
+            json_int(j, "accuracyM", nf.accuracy_m);
+            json_int(j, "ageSec", (now - nf.seen_ms) / 1000);
+            json_str(j, "via", nf.via_wifi ? "wifi" : "cell");
+            json_int(j, "aps", nf.aps);
+            json_obj_end(j);
+        }
+    }
+
+#if GEOFENCE_ENABLED
+    geofence_status_t fence;
+    geofence_get_status(&fence);
+    json_obj_begin(j, "geofence");
+    json_str(j, "state", geofence_state_name(fence.state));
+    if ((fence.state == GEOFENCE_STATE_INSIDE || fence.state == GEOFENCE_STATE_OUTSIDE) && fence.zone[0] != '\0')
+    {
+        json_str(j, "zone", fence.zone);
+        if (fence.state == GEOFENCE_STATE_OUTSIDE)
+            json_int(j, "distanceM", (long long)fence.distance_m);
+    }
+    json_obj_end(j);
+#endif
+
     // Diagnostics
     json_obj_begin(j, "diag");
     json_str(j, "resetReason", s->reset_reason ? s->reset_reason : "unknown");
@@ -601,6 +896,25 @@ static void add_live_fields(json_t *j, const device_state_t *s, int64_t now)
     json_int(j, "uploadsFailed", s_uploads_failed);
     json_int(j, "wifiReconnects", s_wifi_reconnects);
     json_bool(j, "timeSynced", time_is_synced());
+    if (s_boot_online_ms >= 0)
+        json_int(j, "bootOnlineMs", s_boot_online_ms);
+    if (s_link_online_ms >= 0)
+        json_int(j, "linkOnlineMs", s_link_online_ms);
+    if (s->battery_modem_pct >= 0)
+        json_int(j, "batteryModemPct", s->battery_modem_pct);
+    if (net_locator_enabled())
+    {
+        net_stats_t ns;
+        net_locator_stats(&ns);
+        json_int(j, "netLocRequests", ns.requests);
+        json_int(j, "netLocOk", ns.ok);
+        json_int(j, "netLocNotFound", ns.not_found);
+        json_int(j, "netLocFailed", ns.failed);
+        if (ns.last_status != 0)
+            json_int(j, "netLocStatus", ns.last_status);
+        if (ns.limited)
+            json_bool(j, "netLocLimited", true);
+    }
     json_obj_end(j);
 
     json_server_time(j, "timestamp");
@@ -619,6 +933,26 @@ static void add_history_fields(json_t *j, const device_state_t *s)
     json_server_time(j, "timestamp");
 }
 
+// Heartbeat interval for the device's situation: fast while moving or in
+// SOS, slow while still (slower inside a safe zone or with a low battery).
+static uint32_t choose_interval(const device_state_t *s, int64_t now)
+{
+    bool fresh = device_state_fix_is_fresh(s, now);
+    bool moving = fresh && s->speed_valid && s->speed_kmh >= MOTION_SPEED_KMH;
+
+    if (s->sos_active || moving)
+        return CLOUD_INTERVAL_MOVING_MS;
+    if (s->battery_low)
+        return CLOUD_INTERVAL_LOW_BATTERY_MS;
+#if GEOFENCE_ENABLED
+    geofence_status_t fence;
+    geofence_get_status(&fence);
+    if (fence.state == GEOFENCE_STATE_INSIDE)
+        return CLOUD_INTERVAL_SAFE_ZONE_MS;
+#endif
+    return CLOUD_INTERVAL_STILL_MS;
+}
+
 // True when the current fix should be appended to /history.
 static bool fix_belongs_in_history(const device_state_t *s, int64_t now)
 {
@@ -632,7 +966,7 @@ static bool fix_belongs_in_history(const device_state_t *s, int64_t now)
 // the history part.
 static bool send_update(const device_state_t *s, bool with_history, bool *history_written)
 {
-    static char body[1536];
+    static char body[3072];
     int64_t now = device_uptime_ms();
     json_t j;
 
@@ -687,11 +1021,9 @@ static bool send_update(const device_state_t *s, bool with_history, bool *histor
 
 static bool send_sos(const sos_msg_t *msg)
 {
-    char body[384];
+    char body[512];
     json_t j;
     json_begin(&j, body, sizeof(body));
-
-    bool has_location = msg->source != SOS_LOCATION_NONE;
 
     if (msg->type == SOS_MSG_TRIGGER)
     {
@@ -701,7 +1033,7 @@ static bool send_sos(const sos_msg_t *msg)
         json_str(&j, "deviceName", DEVICE_NAME);
         json_str(&j, "stage", "triggered");
         json_str(&j, "locationSource", sos_source_name(msg->source));
-        if (has_location)
+        if (msg->source != SOS_LOCATION_NONE)
         {
             json_num(&j, "lat", msg->lat, 7);
             json_num(&j, "lng", msg->lon, 7);
@@ -712,15 +1044,24 @@ static bool send_sos(const sos_msg_t *msg)
     {
         // Partial update: never touches `active`, so a guardian's
         // acknowledgement is preserved.
-        json_str(&j, "stage", "completed");
-        json_str(&j, "locationSource", sos_source_name(msg->source));
-        if (has_location)
+        const sos_report_t *r = &msg->report;
+        json_str(&j, "stage", r->completed ? "completed" : "in_progress");
+        json_str(&j, "locationSource", sos_source_name(r->source));
+        if (r->source != SOS_LOCATION_NONE)
         {
-            json_num(&j, "lat", msg->lat, 7);
-            json_num(&j, "lng", msg->lon, 7);
+            json_num(&j, "lat", r->lat, 7);
+            json_num(&j, "lng", r->lon, 7);
         }
-        json_bool(&j, "smsSent", msg->sms_sent);
-        json_bool(&j, "callStarted", msg->call_started);
+        json_bool(&j, "smsSent", r->sms_sent);
+        json_bool(&j, "callStarted", r->call_started);
+        json_str(&j, "callState", sos_call_name(r->call_state));
+        json_bool(&j, "callAnswered", r->call_answered);
+        if (r->guardian > 0)
+            json_int(&j, "callGuardian", r->guardian);
+        if (r->call_duration_sec >= 0)
+            json_int(&j, "callDurationSec", r->call_duration_sec);
+        if (r->call_end_reason[0] != '\0')
+            json_str(&j, "callEndReason", r->call_end_reason);
         json_server_time(&j, "updatedAt");
     }
 
@@ -730,6 +1071,358 @@ static bool send_sos(const sos_msg_t *msg)
     ESP_LOGW(TAG, "SOS %s: %s", msg->type == SOS_MSG_TRIGGER ? "alert" : "update", body);
     return cloud_request(msg->type == SOS_MSG_TRIGGER ? HTTP_METHOD_PUT : HTTP_METHOD_PATCH,
                          "sos_alert", body);
+}
+
+// =========================================================
+// DEVICE SIGN-IN
+// =========================================================
+
+// Value of "key": "..." in a JSON reply (Firebase Auth answers are flat).
+static bool json_string_value(const char *json, const char *key, char *out, size_t size)
+{
+    char pattern[32];
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    const char *p = strstr(json, pattern);
+    if (p == NULL)
+        return false;
+    p = strchr(p + strlen(pattern), ':');
+    if (p == NULL)
+        return false;
+    p++;
+    while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')
+        p++;
+    if (*p == '"')
+    {
+        p++;
+        size_t n = 0;
+        while (*p && *p != '"' && n < size - 1)
+            out[n++] = *p++;
+        out[n] = '\0';
+        return *p == '"';
+    }
+    // Numbers (expires_in may be unquoted)
+    size_t n = 0;
+    while (*p && *p != ',' && *p != '}' && *p != ' ' && n < size - 1)
+        out[n++] = *p++;
+    out[n] = '\0';
+    return n > 0;
+}
+
+// One POST to another Google host (sign-in, geolocation) on a short-lived
+// client. Returns the HTTP status; the reply is in s_response. The URL
+// carries a key, so it is never logged.
+static int external_post(const char *url, const char *content_type, const char *body)
+{
+    esp_http_client_config_t config = {
+        .url = url,
+        .method = HTTP_METHOD_POST,
+        .timeout_ms = CLOUD_HTTP_TIMEOUT_MS,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .event_handler = http_event,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (client == NULL)
+        return -1;
+    esp_http_client_set_header(client, "Content-Type", content_type);
+    esp_http_client_set_post_field(client, body, (int)strlen(body));
+    s_response_len = 0;
+    s_response_overflow = false;
+    s_response[0] = '\0';
+    esp_err_t err = esp_http_client_perform(client);
+    int status = (err == ESP_OK) ? esp_http_client_get_status_code(client) : -1;
+    if (err != ESP_OK)
+        ESP_LOGW(TAG, "External HTTPS request failed: %s", esp_err_to_name(err));
+    esp_http_client_cleanup(client);
+    return status;
+}
+
+static void auth_store_refresh(const char *token)
+{
+    if (strcmp(token, s_refresh_token) == 0)
+        return;
+    snprintf(s_refresh_token, sizeof(s_refresh_token), "%s", token);
+    nvs_handle_t nvs;
+    if (nvs_open("auth", NVS_READWRITE, &nvs) == ESP_OK)
+    {
+        nvs_set_str(nvs, "refresh", s_refresh_token);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+}
+
+static bool auth_refresh(void)
+{
+    static char body[700];
+    snprintf(body, sizeof(body), "grant_type=refresh_token&refresh_token=%s", s_refresh_token);
+    int status = external_post("https://securetoken.googleapis.com/v1/token?key=" FIREBASE_WEB_API_KEY,
+                           "application/x-www-form-urlencoded", body);
+    char expires[16] = "";
+    char refresh[sizeof(s_refresh_token)] = "";
+    if (status == 200 && json_string_value(s_response, "id_token", s_id_token, sizeof(s_id_token)) &&
+        json_string_value(s_response, "expires_in", expires, sizeof(expires)))
+    {
+        if (json_string_value(s_response, "refresh_token", refresh, sizeof(refresh)))
+            auth_store_refresh(refresh);
+        s_token_expiry_ms = device_uptime_ms() + (int64_t)atoi(expires) * 1000;
+        return true;
+    }
+    ESP_LOGW(TAG, "Token refresh failed (HTTP %d); signing in again.", status);
+    s_refresh_token[0] = '\0';
+    return false;
+}
+
+static bool auth_sign_in(void)
+{
+    static char body[256];
+    json_t j;
+    json_begin(&j, body, sizeof(body));
+    json_str(&j, "email", DEVICE_AUTH_EMAIL);
+    json_str(&j, "password", DEVICE_AUTH_PASSWORD);
+    json_bool(&j, "returnSecureToken", true);
+    if (!json_end(&j))
+        return false;
+
+    int status = external_post("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=" FIREBASE_WEB_API_KEY,
+                           "application/json", body);
+    char expires[16] = "";
+    char refresh[sizeof(s_refresh_token)] = "";
+    if (status == 200 && json_string_value(s_response, "idToken", s_id_token, sizeof(s_id_token)) &&
+        json_string_value(s_response, "expiresIn", expires, sizeof(expires)))
+    {
+        if (json_string_value(s_response, "refreshToken", refresh, sizeof(refresh)))
+            auth_store_refresh(refresh);
+        s_token_expiry_ms = device_uptime_ms() + (int64_t)atoi(expires) * 1000;
+        return true;
+    }
+    char message[64] = "";
+    json_string_value(s_response, "message", message, sizeof(message));
+    ESP_LOGE(TAG, "Device sign-in failed (HTTP %d %s). Check DEVICE_AUTH_EMAIL/PASSWORD and that the account exists.",
+             status, message);
+    return false;
+}
+
+// Keeps a valid ID token while sign-in is configured. Cheap when the token
+// is still valid; failures retry with back-off (1 -> 10 min) and requests
+// continue unauthenticated meanwhile.
+static void auth_ensure(int64_t now)
+{
+    if (DEVICE_AUTH_EMAIL[0] == '\0' || DEVICE_AUTH_PASSWORD[0] == '\0')
+        return;
+    if (s_id_token[0] != '\0' && now < s_token_expiry_ms - AUTH_REFRESH_MARGIN_MS)
+        return;
+    if (now < s_auth_next_try_ms)
+        return;
+
+    if (s_refresh_token[0] == '\0')
+    {
+        nvs_handle_t nvs;
+        if (nvs_open("auth", NVS_READONLY, &nvs) == ESP_OK)
+        {
+            size_t len = sizeof(s_refresh_token);
+            if (nvs_get_str(nvs, "refresh", s_refresh_token, &len) != ESP_OK)
+                s_refresh_token[0] = '\0';
+            nvs_close(nvs);
+        }
+    }
+
+    bool ok = (s_refresh_token[0] != '\0' && auth_refresh()) || auth_sign_in();
+    if (ok)
+    {
+        s_auth_backoff_ms = 60000;
+        s_auth_next_try_ms = 0;
+        if (!s_auth_announced)
+        {
+            s_auth_announced = true;
+            ESP_LOGI(TAG, "Device signed in to Firebase (token valid %lld s).",
+                     (s_token_expiry_ms - device_uptime_ms()) / 1000);
+        }
+    }
+    else
+    {
+        s_id_token[0] = '\0';
+        s_auth_next_try_ms = now + s_auth_backoff_ms;
+        s_auth_backoff_ms = (s_auth_backoff_ms * 2 > 600000) ? 600000 : s_auth_backoff_ms * 2;
+    }
+}
+
+// =========================================================
+// GEOFENCE
+// =========================================================
+
+#if GEOFENCE_ENABLED
+// Downloads the safe zones. A transport error keeps the zones already
+// known; only a permission error makes the geofence unavailable.
+static void geofence_refresh(void)
+{
+    static bool denied_logged = false;
+
+    if (!cloud_request(HTTP_METHOD_GET, "geofences", NULL))
+    {
+        if (s_last_status == 401 || s_last_status == 403)
+        {
+            geofence_set_unavailable();
+            if (!denied_logged)
+            {
+                denied_logged = true;
+                ESP_LOGE(TAG, "Safe zones cannot be read: allow .read on devices/%s/geofences "
+                              "(see USER_GUIDE.md section 4)", DEVICE_ID);
+            }
+        }
+        return;
+    }
+
+    denied_logged = false;
+
+    if (s_response_overflow || geofence_load_json(s_response) < 0)
+    {
+        ESP_LOGW(TAG, "Safe zone list could not be parsed (%u bytes%s)",
+                 (unsigned)s_response_len, s_response_overflow ? ", too large" : "");
+    }
+}
+
+static bool send_geofence_report(const geofence_report_t *r)
+{
+    char body[384];
+    json_t j;
+    json_begin(&j, body, sizeof(body));
+
+    int64_t ago_sec = (device_uptime_ms() - r->at_ms) / 1000;
+    bool exit = r->event == GEOFENCE_EVENT_EXIT;
+
+    if (exit)
+    {
+        char event_id[12];
+        snprintf(event_id, sizeof(event_id), "%08lx", (unsigned long)esp_random());
+
+        json_bool(&j, "active", true);
+        json_str(&j, "type", "exit");
+        json_str(&j, "eventId", event_id);
+        json_str(&j, "deviceName", DEVICE_NAME);
+        json_str(&j, "zone", r->zone);
+        json_int(&j, "distanceM", (long long)r->distance_m);
+        json_num(&j, "lat", r->lat, 7);
+        json_num(&j, "lng", r->lon, 7);
+        // Detected while offline: the server timestamp is the upload time.
+        json_int(&j, "detectedAgoSec", ago_sec);
+        json_server_time(&j, "timestamp");
+    }
+    else
+    {
+        // Never touches `active`, so an acknowledgement is preserved.
+        json_bool(&j, "returned", true);
+        json_str(&j, "returnedZone", r->zone);
+        json_int(&j, "returnedAgoSec", ago_sec);
+        json_server_time(&j, "returnedAt");
+    }
+
+    if (!json_end(&j))
+        return false;
+
+    if (!cloud_request(exit ? HTTP_METHOD_PUT : HTTP_METHOD_PATCH, "geofence_alert", body))
+        return false;
+
+    // Event log for the dashboard; best effort.
+    json_begin(&j, body, sizeof(body));
+    json_str(&j, "type", exit ? "exit" : "enter");
+    json_str(&j, "zone", r->zone);
+    json_num(&j, "lat", r->lat, 7);
+    json_num(&j, "lng", r->lon, 7);
+    json_int(&j, "detectedAgoSec", ago_sec);
+    json_server_time(&j, "timestamp");
+    if (json_end(&j))
+        cloud_request(HTTP_METHOD_POST, "geofence_events", body);
+
+    return true;
+}
+#endif
+
+// =========================================================
+// WI-FI SCAN (indoor positioning)
+// =========================================================
+
+// Blocking scan (~1 s: active, 20-60 ms per channel). The station stays
+// associated; traffic pauses while the radio is off-channel.
+static bool wifi_scan_now(void)
+{
+    wifi_scan_config_t config = {
+        .show_hidden = false,
+        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
+        .scan_time.active = {.min = 20, .max = 60},
+    };
+
+    int64_t started = device_uptime_ms();
+    if (esp_wifi_scan_start(&config, true) != ESP_OK)
+        return false;
+
+    static wifi_ap_record_t records[20];
+    uint16_t n = sizeof(records) / sizeof(records[0]);
+    if (esp_wifi_scan_get_ap_records(&n, records) != ESP_OK)
+        return false;
+
+    wifi_obs_t obs[20];
+    for (uint16_t i = 0; i < n; i++)
+    {
+        memcpy(obs[i].bssid, records[i].bssid, 6);
+        obs[i].rssi = records[i].rssi;
+        obs[i].channel = records[i].primary;
+        // "_nomap" SSIDs: the owner opted out of online location services
+        size_t len = strnlen((const char *)records[i].ssid, sizeof(records[i].ssid));
+        obs[i].no_online = len >= 6 && memcmp(records[i].ssid + len - 6, "_nomap", 6) == 0;
+    }
+    wifi_locator_set_scan(obs, n);
+    ESP_LOGI(TAG, "Wi-Fi scan: %u access points in %lld ms", n, device_uptime_ms() - started);
+    return true;
+}
+
+// Downloads the Wi-Fi places. Without read permission the dashboard still
+// matches the uploaded scans.
+static void wifi_places_refresh(void)
+{
+    static bool denied_logged = false;
+
+    if (!cloud_request(HTTP_METHOD_GET, "places", NULL))
+    {
+        if (s_last_status == 401 || s_last_status == 403)
+        {
+            wifi_locator_set_unavailable();
+            if (!denied_logged)
+            {
+                denied_logged = true;
+                ESP_LOGW(TAG, "Wi-Fi places cannot be read by the device (rules); the dashboard matches instead.");
+            }
+        }
+        return;
+    }
+    denied_logged = false;
+    if (s_response_overflow || wifi_locator_load_json(s_response) < 0)
+    {
+        ESP_LOGW(TAG, "Wi-Fi places could not be parsed (%u bytes%s)",
+                 (unsigned)s_response_len, s_response_overflow ? ", too large" : "");
+    }
+}
+
+// Online position for a scan made without a GNSS fix (Google Geolocation
+// API). Rate limits, reuse at the same place and back-off are in
+// net_locator.c: at most one request per minute, ~1-2 s each (new TLS
+// connection to another host).
+static void net_locate(const device_state_t *s)
+{
+    if (!net_locator_enabled())
+        return;
+
+    static wifi_obs_t scan[20];
+    static char body[1024];
+    int n = wifi_locator_get_scan(scan, sizeof(scan) / sizeof(scan[0]));
+    int64_t started = device_uptime_ms();
+    if (!net_locator_prepare(scan, n, s->cell_mcc, s->cell_mnc, s->cell_lac, s->cell_cid,
+                             started, body, sizeof(body)))
+        return;
+
+    int status = external_post(NET_LOC_URL GEOLOCATION_API_KEY, "application/json", body);
+    if (status == 200 && s_response_overflow)
+        status = -1;
+    ESP_LOGI(TAG, "POST geolocate -> %d (%lld ms)", status, device_uptime_ms() - started);
+    net_locator_result(status, s_response, device_uptime_ms());
 }
 
 // =========================================================
@@ -749,7 +1442,16 @@ static void cloud_task(void *arg)
     int64_t last_history_ms = 0;
     int64_t last_sos_attempt_ms = 0;
     uint32_t last_history_seq = 0;
+    int64_t last_fence_refresh_ms = 0;
+    int64_t last_fence_attempt_ms = 0;
+    double sent_lat = 0.0, sent_lon = 0.0;     // position in the last upload
+    bool sent_has_location = false;
+    int64_t last_scan_ms = 0;
+    int64_t last_places_ms = 0;
+    double history_lat = 0.0, history_lon = 0.0; // last history point
+    bool history_has_point = false;
     bool was_connected = false;
+    bool online = false;            // an upload succeeded on this connection
     bool time_logged = false;
 
     while (1)
@@ -785,6 +1487,9 @@ static void cloud_task(void *arg)
             {
                 http_reset();
                 was_connected = false;
+                if (online)
+                    buzzer_play(BUZZER_WIFI_LOST);
+                online = false;
             }
             wifi_supervise(now);
             continue;
@@ -794,6 +1499,11 @@ static void cloud_task(void *arg)
         {
             was_connected = true;
             last_heartbeat_ms = 0; // report immediately after (re)connecting
+            last_fence_refresh_ms = 0;
+            last_places_ms = 0;
+            wifi_remember_channel();
+            ESP_LOGI(TAG, "Online path: IP after %lld ms on the link (%lld ms since boot)",
+                     now - s_wifi_assoc_ms, now);
         }
 
         if (!time_logged && time_is_synced())
@@ -820,38 +1530,128 @@ static void cloud_task(void *arg)
             now = device_uptime_ms();
         }
 
-        // 2. Heartbeat (independent of GPS, SIM and modem), carrying a
-        //    history entry when there is a new trail-quality fix.
-        if (last_heartbeat_ms == 0 || now - last_heartbeat_ms >= CLOUD_HEARTBEAT_MS)
+        // 2. Heartbeat (independent of GPS, SIM and modem) at the adaptive
+        //    interval, or at once when the position moved noticeably;
+        //    carries a history entry when the trail needs a new point.
+        device_state_t s;
+        device_state_snapshot(&s);
+        s_interval_ms = choose_interval(&s, now);
+
+        bool moved = s.has_location && sent_has_location &&
+                     device_distance_m(sent_lat, sent_lon, s.latitude, s.longitude) >= CLOUD_UPLOAD_DISTANCE_M;
+        bool first_location = s.has_location && !sent_has_location;
+
+        if (last_heartbeat_ms == 0 || now - last_heartbeat_ms >= (int64_t)s_interval_ms ||
+            ((moved || first_location) && now - last_heartbeat_ms >= 1000))
         {
             last_heartbeat_ms = now;
             wifi_refresh_rssi();
+            device_state_snapshot(&s); // with the fresh RSSI
 
-            device_state_t s;
-            device_state_snapshot(&s);
-
+            // A trail point when the device moved, or now and then while
+            // it stays put; never closer than CLOUD_HISTORY_MIN_INTERVAL_MS.
+            double from_last = history_has_point
+                                   ? device_distance_m(history_lat, history_lon, s.latitude, s.longitude)
+                                   : 1e9;
             bool history_due = s.has_location &&
                                s.fix_seq != last_history_seq &&
                                (last_history_ms == 0 ||
-                                now - last_history_ms >= CLOUD_HISTORY_MIN_INTERVAL_MS);
+                                now - last_history_ms >= CLOUD_HISTORY_MIN_INTERVAL_MS) &&
+                               (from_last >= CLOUD_HISTORY_MIN_DISTANCE_M ||
+                                now - last_history_ms >= CLOUD_HISTORY_STILL_MS);
             bool with_history = history_due && fix_belongs_in_history(&s, now);
 
-            if (history_due && !with_history)
+            bool history_written = false;
+            bool live_ok = send_update(&s, with_history, &history_written);
+
+            if (live_ok && !online)
             {
-                last_history_seq = s.fix_seq; // stale or low quality: skip it
+                online = true;
+                int64_t done = device_uptime_ms();
+                s_link_online_ms = done - s_wifi_assoc_ms;
+                if (s_boot_online_ms < 0)
+                    s_boot_online_ms = done;
+                ESP_LOGI(TAG, "Dashboard online: first upload %lld ms after Wi-Fi link, %lld ms since boot",
+                         s_link_online_ms, done);
+                buzzer_play(BUZZER_ONLINE);
             }
 
-            bool history_written = false;
-            send_update(&s, with_history, &history_written);
+            if (live_ok && s.has_location)
+            {
+                sent_lat = s.latitude;
+                sent_lon = s.longitude;
+                sent_has_location = true;
+            }
 
             if (history_written)
             {
                 last_history_seq = s.fix_seq;
                 last_history_ms = now;
+                history_lat = s.latitude;
+                history_lon = s.longitude;
+                history_has_point = true;
             }
         }
 
-        // 3. Self-healing: Wi-Fi up but nothing uploads for a long time.
+        // Device sign-in after the first heartbeat (never delays it).
+        if (online)
+            auth_ensure(device_uptime_ms());
+
+        // 3. Wi-Fi scan for indoor positioning (never during SOS); without
+        //    a fresh GNSS fix the result is uploaded at once.
+        now = device_uptime_ms();
+        if (online && !s.sos_active)
+        {
+            bool fresh_fix = device_state_fix_is_fresh(&s, now);
+            bool moving = fresh_fix && s.speed_valid && s.speed_kmh >= MOTION_SPEED_KMH;
+            (void)moving;
+            int64_t every = s.battery_low ? WIFI_SCAN_LOW_BATTERY_MS
+                            : !fresh_fix  ? WIFI_SCAN_NO_FIX_MS
+                                          : WIFI_SCAN_FIX_MS;
+            if (last_scan_ms == 0 || now - last_scan_ms >= every)
+            {
+                last_scan_ms = now;
+                if (wifi_scan_now() && !fresh_fix)
+                {
+                    // A recognised recorded place is better, and free.
+                    wifi_match_t place;
+                    if (!(wifi_locator_get_match(&place, WIFI_SCAN_MAX_AGE_MS) && place.exact))
+                        net_locate(&s);
+                    last_heartbeat_ms = 0;
+                }
+            }
+            if (last_places_ms == 0 || now - last_places_ms >= GEOFENCE_REFRESH_MS)
+            {
+                last_places_ms = now;
+                wifi_places_refresh();
+            }
+        }
+
+#if GEOFENCE_ENABLED
+        // 3. Safe zones: refreshed after the first heartbeat so they never
+        //    delay it; exit/enter events uploaded oldest first.
+        now = device_uptime_ms();
+        if (online && (last_fence_refresh_ms == 0 || now - last_fence_refresh_ms >= GEOFENCE_REFRESH_MS))
+        {
+            last_fence_refresh_ms = now;
+            geofence_refresh();
+        }
+
+        geofence_report_t fence_report;
+        if (online && geofence_peek_report(&fence_report) &&
+            (last_fence_attempt_ms == 0 || now - last_fence_attempt_ms >= CLOUD_SOS_RETRY_MS))
+        {
+            last_fence_attempt_ms = now;
+            if (send_geofence_report(&fence_report))
+            {
+                geofence_report_done();
+                last_fence_attempt_ms = 0;
+            }
+        }
+        now = device_uptime_ms();
+#endif
+
+        // 4. Self-healing: Wi-Fi up but nothing uploads for a long time.
         device_state_t health;
         device_state_snapshot(&health);
         int64_t since_ok = now - (health.last_cloud_ok_ms > 0 ? health.last_cloud_ok_ms : 0);
@@ -900,22 +1700,14 @@ void cloud_sync_sos_triggered(void)
     }
 }
 
-void cloud_sync_sos_update(sos_location_source_t source,
-                           double lat,
-                           double lon,
-                           bool sms_sent,
-                           bool call_started)
+void cloud_sync_sos_update(const sos_report_t *report)
 {
-    if (s_queue == NULL)
+    if (s_queue == NULL || report == NULL)
         return;
 
     sos_msg_t msg = {
         .type = SOS_MSG_UPDATE,
-        .source = source,
-        .lat = lat,
-        .lon = lon,
-        .sms_sent = sms_sent,
-        .call_started = call_started,
+        .report = *report,
     };
 
     if (xQueueSend(s_queue, &msg, 0) != pdTRUE)
@@ -930,5 +1722,5 @@ bool cloud_sync_is_healthy(void)
     device_state_snapshot(&s);
     return s.wifi_connected &&
            s.last_cloud_ok_ms > 0 &&
-           (device_uptime_ms() - s.last_cloud_ok_ms) <= (3 * CLOUD_HEARTBEAT_MS + CLOUD_HTTP_TIMEOUT_MS);
+           (device_uptime_ms() - s.last_cloud_ok_ms) <= (3 * (int64_t)s_interval_ms + CLOUD_HTTP_TIMEOUT_MS);
 }

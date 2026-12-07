@@ -8,31 +8,36 @@
    the others from reporting:
 
      safety_task  (prio 10) SOS button (long press), SOS sequence, status LED
-     cloud_task   (prio 4)  Wi-Fi + Firebase heartbeat/history/SOS
-     modem_task   (prio 3)  A9G supervision, GPS, SIM/signal, battery
+     buzzer_task  (prio 6)  sound patterns (never blocks its callers)
+     cloud_task   (prio 4)  Wi-Fi + Firebase heartbeat/history/SOS/safe zones
+     modem_task   (prio 3)  A9G supervision, GPS, SIM/signal, battery,
+                            safe-zone checks and their SMS
 
-   The device heartbeat reaches the website every
-   CLOUD_HEARTBEAT_MS while Wi-Fi is up, with or without
-   GPS fix, SIM card, or a responding modem.
+   The device heartbeat reaches the website while Wi-Fi is up
+   (every 2 s moving, 15-60 s still), with or without GPS fix,
+   SIM card, or a responding modem. GNSS is a continuous 1 Hz
+   NMEA stream separated from AT replies by the A9G driver.
 
-   SOS:
-     - Alert is published to the website immediately.
-     - Start a 10-second fresh GPS acquisition window.
-     - If a fresh GPS fix is obtained within 10 seconds:
-         -> SMS current location
-         -> CALL guardian
+   SOS (fastest path to a human first):
+     - Alert is published to the website immediately and the
+       buzzer starts the SOS pattern.
+     - A GPS fix younger than SOS_FRESH_FIX_MS is used at once;
+       otherwise wait up to SOS_GPS_FIRST_WINDOW_MS for one.
+     - SMS to the first guardian (current, last known, or no
+       location), kept to one SMS segment.
+     - CALL the first guardian. Call progress is followed with
+       AT+CLCC: ringing -> answered -> ended. An unanswered call
+       is hung up after SOS_CALL_RING_TIMEOUT_MS and the second
+       guardian is called.
+     - SMS to the remaining guardians.
+     - The website alert is updated at every step.
+     (SOS_CALL_FIRST = 1: call first, all SMS after the call.)
 
-     - If no fresh GPS fix within 10 seconds BUT a previous
-       live location exists:
-         -> SMS last live seen location
-         -> CALL guardian
-
-     - If no fresh GPS fix AND no previous location exists:
-         -> NO location SMS
-         -> CALL guardian immediately
-
-     - Website alert is updated with the final location and
-       SMS/call results.
+   BUZZER during SOS:
+     long beep + repeating "beep-beep" until a guardian answers,
+     one beep when answered (then silent so the guardian can
+     listen), three falling beeps when the call ends, three slow
+     long beeps when nobody answered.
 
    STATUS LED (outside SOS):
      short blink every 3 s  -> cloud uploads OK
@@ -55,9 +60,14 @@
 #include <string.h>
 
 #include "a9g_module.h"
+#include "battery.h"
+#include "buzzer.h"
 #include "cloud_sync.h"
 #include "device_state.h"
+#include "geofence.h"
+#include "location_engine.h"
 #include "pins_config.h"
+#include "wifi_locator.h"
 
 static const char *TAG = "SOS";
 
@@ -84,13 +94,17 @@ typedef enum
 {
     SOS_STATE_NORMAL = 0,
 
-    SOS_STATE_GPS_WAIT,
+    SOS_STATE_GPS_WAIT,         // no recent fix: brief wait for one
 
-    SOS_STATE_SEND_CURRENT,
+    SOS_STATE_SMS_FIRST,        // SMS to the first guardian
 
-    SOS_STATE_SEND_LAST,
+    SOS_STATE_DIAL,             // call the current guardian
 
-    SOS_STATE_CALL
+    SOS_STATE_CALL_MONITOR,     // ringing / answered, followed with AT+CLCC
+
+    SOS_STATE_SMS_REST,         // remaining SMS after the call
+
+    SOS_STATE_FINISH
 
 } sos_state_t;
 
@@ -111,7 +125,18 @@ static int64_t last_sos_gps_attempt_ms = 0;
 // Written by modem_task, read by safety_task.
 static volatile bool a9g_ready = false;
 
-static bool sos_sms_ok = false;
+// Progress published to the website.
+static sos_report_t sos_report = {0};
+
+// Guardian being called (1-based).
+static int sos_guardian = 0;
+
+static int64_t sos_call_started_ms = 0;
+static int64_t sos_call_answered_ms = 0;
+static int64_t sos_last_call_poll_ms = 0;
+static bool sos_call_answered_now = false;
+static bool sos_call_status_supported = false;
+static int sos_call_unknown_polls = 0;
 
 // =========================================================
 // TIME
@@ -123,37 +148,17 @@ static int64_t now_ms(void)
 }
 
 // =========================================================
-// BUZZER
+// GUARDIANS
 // =========================================================
 
-static void beep(
-    int times,
-    int duration_ms)
+static int guardian_count(void)
 {
-    for (int i = 0; i < times; i++)
-    {
-        gpio_set_level(
-            BUZZER_PIN,
-            1
-        );
+    return (strlen(PARENT_NUMBER_2) > 0) ? 2 : 1;
+}
 
-        vTaskDelay(
-            pdMS_TO_TICKS(
-                duration_ms
-            )
-        );
-
-        gpio_set_level(
-            BUZZER_PIN,
-            0
-        );
-
-        vTaskDelay(
-            pdMS_TO_TICKS(
-                duration_ms
-            )
-        );
-    }
+static const char *guardian_number(int guardian)
+{
+    return (guardian == 2) ? PARENT_NUMBER_2 : PARENT_NUMBER;
 }
 
 // =========================================================
@@ -231,121 +236,158 @@ static bool request_gps_and_save(
 }
 
 // =========================================================
-// CURRENT LOCATION SMS
+// SOS LOCATION + PROGRESS
 // =========================================================
 
-static void build_current_location_message(
-    char *out,
-    size_t out_size,
-    const gps_location_t *location)
-{
-    snprintf(
-        out,
-        out_size,
-
-        "SOS EMERGENCY\r\n"
-        "\r\n"
-        "Emergency SOS has been activated.\r\n"
-        "\r\n"
-        "CURRENT LIVE LOCATION:\r\n"
-        "https://maps.google.com/?q=%.7f,%.7f\r\n"
-        "\r\n"
-        "Latitude: %.7f\r\n"
-        "Longitude: %.7f\r\n"
-        "\r\n"
-        "Location Status: CURRENT LIVE GPS LOCATION",
-
-        location->latitude,
-        location->longitude,
-
-        location->latitude,
-        location->longitude
-    );
-}
-
-// =========================================================
-// LAST LIVE LOCATION SMS
-// =========================================================
-
-static void build_last_location_message(
-    char *out,
-    size_t out_size)
+// Picks the best location for the SMS and the website alert.
+static void choose_sos_location(void)
 {
     gps_location_t last_live_location =
         last_known_location();
 
-    int64_t age_ms =
-        now_ms() -
-        last_live_location.fix_time_ms;
+    if (sos_current_location.valid)
+    {
+        sos_report.source = SOS_LOCATION_CURRENT;
+        sos_report.lat = sos_current_location.latitude;
+        sos_report.lon = sos_current_location.longitude;
+    }
+    else if (last_live_location.valid)
+    {
+        sos_report.source = SOS_LOCATION_LAST_KNOWN;
+        sos_report.lat = last_live_location.latitude;
+        sos_report.lon = last_live_location.longitude;
+    }
+    else
+    {
+        sos_report.source = SOS_LOCATION_NONE;
+        sos_report.lat = 0.0;
+        sos_report.lon = 0.0;
+    }
+}
 
-    int64_t age_seconds =
-        age_ms / 1000;
-
-    snprintf(
-        out,
-        out_size,
-
-        "SOS EMERGENCY\r\n"
-        "\r\n"
-        "Emergency SOS has been activated.\r\n"
-        "\r\n"
-        "CURRENT LIVE LOCATION: NOT AVAILABLE\r\n"
-        "\r\n"
-        "The device could not obtain a new GPS location "
-        "within 10 seconds.\r\n"
-        "\r\n"
-        "LAST LIVE SEEN LOCATION:\r\n"
-        "https://maps.google.com/?q=%.7f,%.7f\r\n"
-        "\r\n"
-        "Latitude: %.7f\r\n"
-        "Longitude: %.7f\r\n"
-        "\r\n"
-        "Location was last successfully updated "
-        "%lld seconds ago.\r\n"
-        "\r\n"
-        "Location Status: LAST LIVE SEEN LOCATION",
-
-        last_live_location.latitude,
-        last_live_location.longitude,
-
-        last_live_location.latitude,
-        last_live_location.longitude,
-
-        age_seconds
+static void publish_sos_progress(void)
+{
+    cloud_sync_sos_update(
+        &sos_report
     );
 }
 
 // =========================================================
-// SEND SMS TO GUARDIANS
+// SOS SMS
+// =========================================================
+//
+// Kept under 160 characters: a single SMS segment is sent
+// noticeably faster than a multi-part message.
+//
 // =========================================================
 
-static bool send_emergency_sms(
-    const char *message)
+static int gps_accuracy_m(void);
+
+static void build_sos_message(
+    char *out,
+    size_t out_size)
 {
-    bool primary_ok =
-        a9g_send_sms(
-            PARENT_NUMBER,
-            message
-        );
+    const char *next_step =
+        SOS_CALL_FIRST ? "Device called you." : "Calling you now.";
 
-    bool overall_ok =
-        primary_ok;
-
-    // Optional second guardian
-    if (strlen(PARENT_NUMBER_2) > 0)
+    if (sos_report.source == SOS_LOCATION_CURRENT)
     {
-        bool second_ok =
-            a9g_send_sms(
-                PARENT_NUMBER_2,
-                message
-            );
+        int64_t age_s =
+            (now_ms() - sos_current_location.fix_time_ms) / 1000;
 
-        overall_ok =
-            overall_ok &&
-            second_ok;
+        snprintf(
+            out,
+            out_size,
+            "SOS! %s needs help.\n"
+            "Live location (GPS +-%dm): https://maps.google.com/?q=%.6f,%.6f\n"
+            "Fix %llds ago. %s",
+            DEVICE_NAME,
+            gps_accuracy_m(),
+            sos_report.lat,
+            sos_report.lon,
+            age_s,
+            next_step
+        );
     }
+    else if (sos_report.source == SOS_LOCATION_LAST_KNOWN)
+    {
+        int64_t age_s =
+            (now_ms() - last_known_location().fix_time_ms) / 1000;
 
-    return overall_ok;
+        // Indoors the GNSS fix is old; a Wi-Fi match says where it is now.
+        char indoor[40] = "";
+        wifi_match_t wifi;
+        if (wifi_locator_get_match(&wifi, WIFI_SCAN_MAX_AGE_MS))
+        {
+            snprintf(indoor, sizeof(indoor), "%s %.14s (Wi-Fi). ",
+                     wifi.exact ? "Now at" : "Now near", wifi.place);
+        }
+
+        char age[24];
+
+        if (age_s < 120)
+            snprintf(age, sizeof(age), "%llds", age_s);
+        else
+            snprintf(age, sizeof(age), "%lld min", age_s / 60);
+
+        snprintf(
+            out,
+            out_size,
+            "SOS! %s needs help.\n"
+            "Last known location (%s old): https://maps.google.com/?q=%.6f,%.6f\n"
+            "%s%s",
+            DEVICE_NAME,
+            age,
+            sos_report.lat,
+            sos_report.lon,
+            indoor,
+            next_step
+        );
+    }
+    else
+    {
+        snprintf(
+            out,
+            out_size,
+            "SOS! %s needs help.\n"
+            "Location unavailable (no GPS fix yet).\n"
+            "%s",
+            DEVICE_NAME,
+            next_step
+        );
+    }
+}
+
+// Accuracy of the current GNSS position for the SMS (the location engine
+// estimate; 15 m when unknown).
+static int gps_accuracy_m(void)
+{
+    loc_estimate_t est;
+    location_engine_get(&est);
+    return (est.source == LOC_SOURCE_GNSS && est.accuracy_m > 0) ? est.accuracy_m : 15;
+}
+
+static bool send_sos_sms(
+    int guardian)
+{
+    char message[200];
+
+    build_sos_message(
+        message,
+        sizeof(message)
+    );
+
+    ESP_LOGI(
+        TAG,
+        "Sending SOS SMS to guardian %d (%u chars).",
+        guardian,
+        (unsigned)strlen(message)
+    );
+
+    return a9g_send_sms(
+        guardian_number(guardian),
+        message
+    );
 }
 
 // =========================================================
@@ -366,11 +408,6 @@ static void start_sos_sequence(void)
 
     ESP_LOGW(
         TAG,
-        "Starting 10-second LIVE GPS window."
-    );
-
-    ESP_LOGW(
-        TAG,
         "======================================"
     );
 
@@ -387,67 +424,313 @@ static void start_sos_sequence(void)
         1
     );
 
-    beep(
-        2,
-        80
+    buzzer_play(
+        BUZZER_SOS_ALERTING
     );
 
-    if (!a9g_ready)
-    {
-        ESP_LOGE(
-            TAG,
-            "A9G is not ready."
-        );
+    memset(
+        &sos_report,
+        0,
+        sizeof(sos_report)
+    );
 
-        ESP_LOGW(
-            TAG,
-            "Calling guardian anyway."
-        );
+    sos_report.call_duration_sec =
+        -1;
 
-        bool call_ok =
-            a9g_make_call(
-                PARENT_NUMBER
-            );
+    sos_guardian =
+        1;
 
-        gps_location_t last_live_location =
-            last_known_location();
-
-        cloud_sync_sos_update(
-            last_live_location.valid ? SOS_LOCATION_LAST_KNOWN : SOS_LOCATION_NONE,
-            last_live_location.latitude,
-            last_live_location.longitude,
-            false,
-            call_ok
-        );
-
-        device_state_set_sos_active(false);
-
-        a9g_preempt_background(false);
-
-        gpio_set_level(
-            STATUS_LED_PIN,
-            0
-        );
-
-        return;
-    }
-
-    sos_current_location.valid =
+    sos_call_answered_now =
         false;
-
-    sos_sms_ok =
-        false;
-
-    sos_state =
-        SOS_STATE_GPS_WAIT;
 
     sos_started_ms =
         now_ms();
 
     last_sos_gps_attempt_ms =
         0;
+
+    // The modem task keeps the fix fresh; no need to wait for a new one.
+    sos_current_location =
+        last_known_location();
+
+    sos_current_location.valid =
+        sos_current_location.valid &&
+        (sos_started_ms - sos_current_location.fix_time_ms) <= SOS_FRESH_FIX_MS;
+
+    if (!a9g_ready)
+    {
+        ESP_LOGE(
+            TAG,
+            "A9G is not ready. Calling guardian anyway."
+        );
+
+        choose_sos_location();
+
+        sos_state =
+            SOS_STATE_DIAL;
+
+        return;
+    }
+
+    if (SOS_CALL_FIRST)
+    {
+        choose_sos_location();
+
+        sos_state =
+            SOS_STATE_DIAL;
+    }
+    else if (sos_current_location.valid)
+    {
+        ESP_LOGI(
+            TAG,
+            "Recent GPS fix available. Sending SMS now."
+        );
+
+        sos_state =
+            SOS_STATE_SMS_FIRST;
+    }
+    else
+    {
+        ESP_LOGW(
+            TAG,
+            "No recent GPS fix. Waiting up to %d ms for one.",
+            SOS_GPS_FIRST_WINDOW_MS
+        );
+
+        sos_state =
+            SOS_STATE_GPS_WAIT;
+    }
 }
 
+// =========================================================
+// CALL HANDLING
+// =========================================================
+
+// Moves on after a call: the next guardian if nobody answered yet,
+// otherwise the remaining SMS.
+static void after_call(void)
+{
+    if (!sos_report.call_answered &&
+        sos_guardian < guardian_count())
+    {
+        sos_guardian++;
+
+        ESP_LOGW(
+            TAG,
+            "Guardian did not answer. Calling guardian %d.",
+            sos_guardian
+        );
+
+        sos_state =
+            SOS_STATE_DIAL;
+
+        return;
+    }
+
+    sos_state =
+        SOS_STATE_SMS_REST;
+}
+
+static void end_call(
+    sos_call_state_t result)
+{
+    if (sos_call_answered_now)
+    {
+        sos_report.call_duration_sec =
+            (int)((now_ms() - sos_call_answered_ms) / 1000);
+    }
+
+    sos_report.call_state =
+        result;
+
+    // Why the network released the call (barred, unreachable, no
+    // credit...): the key clue when a "ringing" call never reached the phone.
+    char event[64];
+    uint32_t event_age = 0;
+
+    a9g_call_end_reason(
+        sos_report.call_end_reason,
+        sizeof(sos_report.call_end_reason)
+    );
+
+    a9g_last_call_event(
+        event,
+        sizeof(event),
+        &event_age
+    );
+
+    ESP_LOGW(
+        TAG,
+        "Call end reason (AT+CEER): %s | last modem event: %s (%lu ms ago)",
+        sos_report.call_end_reason[0] ? sos_report.call_end_reason : "(none)",
+        event[0] ? event : "(none)",
+        (unsigned long)event_age
+    );
+
+    publish_sos_progress();
+
+    ESP_LOGW(
+        TAG,
+        "Call to guardian %d finished: %s.",
+        sos_guardian,
+        result == SOS_CALL_ENDED ? "answered and ended"
+        : result == SOS_CALL_NO_ANSWER ? "not answered"
+        : result == SOS_CALL_UNCONFIRMED ? "status not reported by modem"
+        : "failed"
+    );
+
+    if (result == SOS_CALL_ENDED)
+    {
+        buzzer_play(
+            BUZZER_CALL_ENDED
+        );
+    }
+
+    sos_call_answered_now =
+        false;
+
+    after_call();
+}
+
+static void monitor_call(
+    int64_t current_ms)
+{
+    if ((current_ms - sos_last_call_poll_ms) < SOS_CALL_POLL_MS)
+        return;
+
+    sos_last_call_poll_ms =
+        current_ms;
+
+    int64_t elapsed =
+        current_ms - sos_call_started_ms;
+
+    a9g_call_status_t status =
+        a9g_get_call_status();
+
+    gpio_set_level(
+        STATUS_LED_PIN,
+        ((current_ms / 500) % 2 == 0) ? 1 : 0
+    );
+
+    switch (status)
+    {
+        case A9G_CALL_ACTIVE:
+        {
+            sos_call_status_supported =
+                true;
+
+            sos_call_unknown_polls =
+                0;
+
+            if (!sos_call_answered_now)
+            {
+                sos_call_answered_now =
+                    true;
+
+                sos_call_answered_ms =
+                    current_ms;
+
+                sos_report.call_answered =
+                    true;
+
+                sos_report.call_state =
+                    SOS_CALL_ANSWERED;
+
+                buzzer_play(
+                    BUZZER_CALL_ANSWERED
+                );
+
+                publish_sos_progress();
+
+                ESP_LOGW(
+                    TAG,
+                    "GUARDIAN %d ANSWERED after %lld ms.",
+                    sos_guardian,
+                    elapsed
+                );
+            }
+            else if ((current_ms - sos_call_answered_ms) >= SOS_CALL_MAX_MS)
+            {
+                a9g_hangup();
+
+                end_call(
+                    SOS_CALL_ENDED
+                );
+            }
+
+            break;
+        }
+
+        case A9G_CALL_DIALING:
+        case A9G_CALL_RINGING:
+        {
+            sos_call_status_supported =
+                true;
+
+            sos_call_unknown_polls =
+                0;
+
+            if (status == A9G_CALL_RINGING &&
+                sos_report.call_state != SOS_CALL_RINGING)
+            {
+                sos_report.call_state =
+                    SOS_CALL_RINGING;
+
+                publish_sos_progress();
+
+                ESP_LOGI(
+                    TAG,
+                    "Guardian %d phone is ringing.",
+                    sos_guardian
+                );
+            }
+
+            if (elapsed >= SOS_CALL_RING_TIMEOUT_MS)
+            {
+                a9g_hangup();
+
+                end_call(
+                    SOS_CALL_NO_ANSWER
+                );
+            }
+
+            break;
+        }
+
+        case A9G_CALL_IDLE:
+        {
+            // Right after ATD some modems list no call for a moment.
+            if (!sos_call_status_supported &&
+                elapsed < 3000)
+            {
+                break;
+            }
+
+            end_call(
+                sos_call_answered_now ? SOS_CALL_ENDED : SOS_CALL_NO_ANSWER
+            );
+
+            break;
+        }
+
+        default:
+        {
+            // No answer to AT+CLCC: fall back to a fixed hold, or give up
+            // after repeated silence on a modem that did report status.
+            sos_call_unknown_polls++;
+
+            if ((!sos_call_status_supported && elapsed >= SOS_CALL_FALLBACK_HOLD_MS) ||
+                sos_call_unknown_polls >= 10)
+            {
+                end_call(
+                    sos_call_answered_now ? SOS_CALL_ENDED : SOS_CALL_UNCONFIRMED
+                );
+            }
+
+            break;
+        }
+    }
+}
 
 // =========================================================
 // SOS STATE MACHINE
@@ -464,65 +747,31 @@ static void handle_sos_state_machine(void)
     int64_t current_ms =
         now_ms();
 
-    gps_location_t last_live_location =
-        last_known_location();
-
     switch (sos_state)
     {
         // =================================================
-        // WAIT FOR FRESH GPS
+        // WAIT FOR FRESH GPS (only without a recent fix)
         // =================================================
 
         case SOS_STATE_GPS_WAIT:
         {
-            int64_t elapsed =
-                current_ms -
-                sos_started_ms;
+            int64_t remaining_ms =
+                SOS_GPS_FIRST_WINDOW_MS -
+                (current_ms - sos_started_ms);
 
-            // ---------------------------------------------
-            // 10-second deadline reached
-            // ---------------------------------------------
-
-            if (elapsed >=
-                SOS_GPS_FIRST_WINDOW_MS)
+            if (remaining_ms <= 0)
             {
                 ESP_LOGW(
                     TAG,
-                    "NO CURRENT GPS FIX WITHIN 10 SECONDS."
+                    "No GPS fix within %d ms. Using last known location.",
+                    SOS_GPS_FIRST_WINDOW_MS
                 );
 
-                if (last_live_location.valid)
-                {
-                    ESP_LOGW(
-                        TAG,
-                        "Using LAST LIVE SEEN LOCATION."
-                    );
-
-                    sos_state =
-                        SOS_STATE_SEND_LAST;
-                }
-                else
-                {
-                    ESP_LOGW(
-                        TAG,
-                        "NO LAST LIVE LOCATION EXISTS."
-                    );
-
-                    ESP_LOGW(
-                        TAG,
-                        "CALLING GUARDIAN WITHOUT SMS."
-                    );
-
-                    sos_state =
-                        SOS_STATE_CALL;
-                }
+                sos_state =
+                    SOS_STATE_SMS_FIRST;
 
                 break;
             }
-
-            // ---------------------------------------------
-            // GPS polling interval
-            // ---------------------------------------------
 
             bool should_try =
                 (last_sos_gps_attempt_ms == 0) ||
@@ -536,144 +785,48 @@ static void handle_sos_state_machine(void)
             last_sos_gps_attempt_ms =
                 current_ms;
 
-            // ---------------------------------------------
-            // Calculate EXACT remaining time
-            // ---------------------------------------------
-
-            current_ms =
-                now_ms();
-
-            elapsed =
-                current_ms -
-                sos_started_ms;
-
-            int64_t remaining_ms =
-                SOS_GPS_FIRST_WINDOW_MS -
-                elapsed;
-
-            if (remaining_ms <= 0)
-            {
-                break;
-            }
-
             // Never allow the GPS command itself to run
-            // beyond the 10-second SOS window.
+            // beyond the SOS window.
             uint32_t gps_timeout =
                 (remaining_ms >
                  3000)
                     ? 3000
                     : (uint32_t)remaining_ms;
 
-            ESP_LOGI(
-                TAG,
-                "SOS GPS attempt. %lld ms remaining.",
-                remaining_ms
-            );
-
             if (request_gps_and_save(
                     &sos_current_location,
                     gps_timeout))
             {
-                // IMPORTANT:
-                // Check the deadline again AFTER the GPS
-                // command returns.
-                int64_t finished_ms =
-                    now_ms();
+                ESP_LOGI(
+                    TAG,
+                    "CURRENT GPS LOCATION FOUND."
+                );
 
-                if ((finished_ms -
-                     sos_started_ms) <=
-                    SOS_GPS_FIRST_WINDOW_MS)
-                {
-                    ESP_LOGI(
-                        TAG,
-                        "CURRENT GPS LOCATION FOUND "
-                        "WITHIN 10 SECONDS."
-                    );
-
-                    sos_state =
-                        SOS_STATE_SEND_CURRENT;
-                }
-                else
-                {
-                    ESP_LOGW(
-                        TAG,
-                        "GPS response arrived AFTER "
-                        "10-second deadline."
-                    );
-
-                    if (last_live_location.valid)
-                    {
-                        sos_state =
-                            SOS_STATE_SEND_LAST;
-                    }
-                    else
-                    {
-                        sos_state =
-                            SOS_STATE_CALL;
-                    }
-                }
+                sos_state =
+                    SOS_STATE_SMS_FIRST;
             }
 
             break;
         }
 
         // =================================================
-        // CURRENT LOCATION SMS
+        // SMS TO THE FIRST GUARDIAN
         // =================================================
 
-        case SOS_STATE_SEND_CURRENT:
+        case SOS_STATE_SMS_FIRST:
         {
-            char message[512];
+            choose_sos_location();
 
-            build_current_location_message(
-                message,
-                sizeof(message),
-                &sos_current_location
-            );
-
-            ESP_LOGI(
-                TAG,
-                "Sending CURRENT GPS location SMS."
-            );
-
-            sos_sms_ok =
-                send_emergency_sms(
-                    message
+            sos_report.sms_sent =
+                send_sos_sms(
+                    1
                 );
+
+            publish_sos_progress();
 
             // Call ALWAYS follows
             sos_state =
-                SOS_STATE_CALL;
-
-            break;
-        }
-
-        // =================================================
-        // LAST LIVE LOCATION SMS
-        // =================================================
-
-        case SOS_STATE_SEND_LAST:
-        {
-            char message[512];
-
-            build_last_location_message(
-                message,
-                sizeof(message)
-            );
-
-            ESP_LOGI(
-                TAG,
-                "Sending LAST LIVE SEEN location SMS."
-            );
-
-            sos_sms_ok =
-                send_emergency_sms(
-                    message
-                );
-
-            // Call ALWAYS follows
-            sos_state =
-                SOS_STATE_CALL;
+                SOS_STATE_DIAL;
 
             break;
         }
@@ -682,66 +835,46 @@ static void handle_sos_state_machine(void)
         // EMERGENCY CALL
         // =================================================
 
-        case SOS_STATE_CALL:
+        case SOS_STATE_DIAL:
         {
             ESP_LOGW(
                 TAG,
-                "======================================"
+                "CALLING GUARDIAN %d (%lld ms after SOS)",
+                sos_guardian,
+                current_ms - sos_started_ms
             );
 
-            ESP_LOGW(
-                TAG,
-                "STARTING EMERGENCY CALL"
-            );
+            sos_report.guardian =
+                sos_guardian;
 
-            ESP_LOGW(
-                TAG,
-                "======================================"
-            );
+            sos_report.call_state =
+                SOS_CALL_DIALING;
 
-            bool call_ok =
-                a9g_make_call(
-                    PARENT_NUMBER
-                );
+            publish_sos_progress();
 
-            // Attach the final location and results to the website alert.
-            if (sos_current_location.valid)
+            if (a9g_make_call(
+                    guardian_number(sos_guardian)))
             {
-                cloud_sync_sos_update(
-                    SOS_LOCATION_CURRENT,
-                    sos_current_location.latitude,
-                    sos_current_location.longitude,
-                    sos_sms_ok,
-                    call_ok
-                );
-            }
-            else if (last_live_location.valid)
-            {
-                cloud_sync_sos_update(
-                    SOS_LOCATION_LAST_KNOWN,
-                    last_live_location.latitude,
-                    last_live_location.longitude,
-                    sos_sms_ok,
-                    call_ok
-                );
-            }
-            else
-            {
-                cloud_sync_sos_update(
-                    SOS_LOCATION_NONE,
-                    0.0,
-                    0.0,
-                    sos_sms_ok,
-                    call_ok
-                );
-            }
+                sos_report.call_started =
+                    true;
 
-            if (call_ok)
-            {
-                ESP_LOGI(
-                    TAG,
-                    "EMERGENCY CALL STARTED."
-                );
+                sos_call_started_ms =
+                    now_ms();
+
+                sos_last_call_poll_ms =
+                    sos_call_started_ms;
+
+                sos_call_status_supported =
+                    false;
+
+                sos_call_unknown_polls =
+                    0;
+
+                sos_call_answered_now =
+                    false;
+
+                sos_state =
+                    SOS_STATE_CALL_MONITOR;
             }
             else
             {
@@ -749,16 +882,73 @@ static void handle_sos_state_machine(void)
                     TAG,
                     "EMERGENCY CALL FAILED."
                 );
+
+                end_call(
+                    SOS_CALL_FAILED
+                );
             }
 
-            // ---------------------------------------------
-            // Sustain call duration (allow call to connect/ring)
-            // ---------------------------------------------
-            ESP_LOGI(TAG, "Call in progress... sustaining emergency mode for 25 seconds.");
-            for (int s = 0; s < 25; s++)
+            break;
+        }
+
+        case SOS_STATE_CALL_MONITOR:
+        {
+            monitor_call(
+                current_ms
+            );
+
+            break;
+        }
+
+        // =================================================
+        // REMAINING SMS
+        // =================================================
+
+        case SOS_STATE_SMS_REST:
+        {
+            if (a9g_ready)
             {
-                gpio_set_level(STATUS_LED_PIN, (s % 2 == 0) ? 1 : 0);
-                vTaskDelay(pdMS_TO_TICKS(1000));
+                int first =
+                    SOS_CALL_FIRST ? 1 : 2;
+
+                bool all_ok =
+                    SOS_CALL_FIRST ? true : sos_report.sms_sent;
+
+                for (int g = first; g <= guardian_count(); g++)
+                {
+                    all_ok =
+                        send_sos_sms(g) && all_ok;
+                }
+
+                sos_report.sms_sent =
+                    all_ok;
+            }
+
+            sos_state =
+                SOS_STATE_FINISH;
+
+            break;
+        }
+
+        // =================================================
+        // DONE
+        // =================================================
+
+        case SOS_STATE_FINISH:
+        {
+            sos_report.completed =
+                true;
+
+            publish_sos_progress();
+
+            // An answered call already played its "ended" pattern.
+            if (!sos_report.call_answered)
+            {
+                buzzer_play(
+                    sos_report.call_state == SOS_CALL_UNCONFIRMED
+                        ? BUZZER_CALL_ENDED
+                        : BUZZER_CALL_FAILED
+                );
             }
 
             gpio_set_level(
@@ -773,7 +963,10 @@ static void handle_sos_state_machine(void)
 
             ESP_LOGW(
                 TAG,
-                "SOS SEQUENCE COMPLETE"
+                "SOS SEQUENCE COMPLETE (%lld ms): SMS %s, call %s",
+                current_ms - sos_started_ms,
+                sos_report.sms_sent ? "sent" : "not sent",
+                sos_report.call_answered ? "answered" : "not answered"
             );
 
             ESP_LOGW(
@@ -911,14 +1104,13 @@ static void gpio_setup(void)
     );
 
     // ---------------------------------------------
-    // LED + buzzer
+    // LED (the buzzer is set up by buzzer_init)
     // ---------------------------------------------
 
     gpio_config_t output_cfg =
     {
         .pin_bit_mask =
-            (1ULL << STATUS_LED_PIN) |
-            (1ULL << BUZZER_PIN),
+            1ULL << STATUS_LED_PIN,
 
         .mode =
             GPIO_MODE_OUTPUT,
@@ -941,11 +1133,6 @@ static void gpio_setup(void)
 
     gpio_set_level(
         STATUS_LED_PIN,
-        0
-    );
-
-    gpio_set_level(
-        BUZZER_PIN,
         0
     );
 }
@@ -1015,7 +1202,38 @@ static void modem_bring_up(void)
     bool gps_ok =
         a9g_enable_gps();
 
+    if (gps_ok)
+    {
+        a9g_gnss_setup();
+    }
+
+    // Once per firmware version (NVS): verify what this A9G supports.
+    static bool probed = false;
+    if (!probed)
+    {
+        probed = true;
+        nvs_handle_t nvs;
+        char done[16] = "";
+        size_t len = sizeof(done);
+        if (nvs_open("beacon", NVS_READWRITE, &nvs) == ESP_OK)
+        {
+            nvs_get_str(nvs, "probed_fw", done, &len);
+            if (strcmp(done, FIRMWARE_VERSION) != 0 || A9G_CAPABILITY_PROBE)
+            {
+                a9g_capability_probe();
+                nvs_set_str(nvs, "probed_fw", FIRMWARE_VERSION);
+                nvs_commit(nvs);
+            }
+            nvs_close(nvs);
+        }
+    }
+
     device_state_set_gps_enabled(gps_ok);
+
+    if (gps_ok)
+    {
+        a9g_gnss_stream_start();
+    }
 
     ESP_LOGI(
         TAG,
@@ -1024,15 +1242,121 @@ static void modem_bring_up(void)
     );
 }
 
-static void poll_gps(void)
+// Every new background fix: first-fix beep and the safe-zone check (runs
+// without Wi-Fi, so leaving home is noticed after home Wi-Fi is gone).
+static void on_background_fix(
+    double lat,
+    double lon,
+    double hdop)
 {
-    static a9g_gps_result_t last_result = A9G_GPS_FIX;
-    static int64_t last_searching_log_ms = 0;
+    static bool first_fix_announced = false;
+
+    if (!first_fix_announced)
+    {
+        first_fix_announced = true;
+
+        buzzer_play(
+            BUZZER_GPS_FIX
+        );
+    }
+
+#if GEOFENCE_ENABLED
+    if (hdop > GPS_MAX_HDOP_FOR_TRAIL)
+        return;
+
+    geofence_event_t event =
+        geofence_evaluate(
+            lat,
+            lon,
+            hdop
+        );
+
+#if GEOFENCE_BUZZER
+    if (event == GEOFENCE_EVENT_EXIT)
+    {
+        buzzer_play(
+            BUZZER_GEOFENCE_EXIT
+        );
+    }
+#else
+    (void)event;
+#endif
+#else
+    (void)lat;
+    (void)lon;
+    (void)hdop;
+#endif
+}
+
+#if GEOFENCE_ENABLED && GEOFENCE_SMS
+// Sends a waiting safe-zone SMS once the SIM is registered. Cut short (and
+// retried later) whenever SOS needs the modem.
+static void send_pending_geofence_sms(void)
+{
+    static int attempts = 0;
+    static int64_t last_attempt_ms = 0;
+
+    char text[160];
+
+    if (!geofence_peek_sms(text, sizeof(text)))
+    {
+        attempts = 0;
+        return;
+    }
 
     device_state_t state;
     device_state_snapshot(&state);
 
-    if (!state.gps_enabled)
+    if (!state.sim_ready || !state.gsm_registered)
+        return;
+
+    int64_t current_ms =
+        now_ms();
+
+    if (last_attempt_ms != 0 &&
+        (current_ms - last_attempt_ms) < 30000)
+    {
+        return;
+    }
+
+    last_attempt_ms =
+        current_ms;
+
+    if (a9g_send_sms(PARENT_NUMBER, text))
+    {
+        ESP_LOGI(TAG, "Safe-zone SMS sent.");
+        geofence_sms_done();
+        attempts = 0;
+    }
+    else if (sos_state != SOS_STATE_NORMAL)
+    {
+        // Interrupted by SOS; does not count as a failure.
+    }
+    else if (++attempts >= 3)
+    {
+        ESP_LOGE(TAG, "Safe-zone SMS failed 3 times; giving up.");
+        geofence_sms_done();
+        attempts = 0;
+    }
+}
+#endif
+
+// Consumes the 1 Hz GNSS epochs from the A9G driver (no UART access), and
+// supervises the stream. uart_allowed = false during SOS: only epochs are
+// consumed, no modem commands are sent.
+static void poll_gps(bool uart_allowed)
+{
+    static a9g_gps_result_t last_result = A9G_GPS_FIX;
+    static int64_t last_searching_log_ms = 0;
+    static uint32_t epoch_seq = 0;
+    static int64_t last_restart_ms = 0;
+    static int64_t last_location_poll_ms = 0;
+    static int restarts = 0;
+
+    device_state_t state;
+    device_state_snapshot(&state);
+
+    if (uart_allowed && !state.gps_enabled)
     {
         device_state_set_gps_enabled(a9g_enable_gps());
     }
@@ -1040,7 +1364,7 @@ static void poll_gps(void)
     // Prefer the NMEA stream (receiver speed, course, satellites, HDOP);
     // fall back to AT+LOCATION if this A9G firmware does not provide it.
     static bool nmea_available = true;
-    static int nmea_misses = 0;
+    static bool nmea_logged = false;
 
     a9g_gps_result_t result = A9G_GPS_NO_RESPONSE;
 
@@ -1048,12 +1372,46 @@ static void poll_gps(void)
     {
         a9g_nmea_t nmea;
 
-        if (a9g_read_nmea(&nmea, GPS_NMEA_LISTEN_MS))
+        if (!a9g_gnss_latest(&nmea, &epoch_seq))
         {
-            if (nmea_misses >= 0)
+            // Between epochs, or the stream stopped: restart it when stale.
+            int64_t t = now_ms();
+            if (uart_allowed && !a9g_gnss_streaming(GPS_STREAM_STALE_MS) &&
+                (last_restart_ms == 0 || t - last_restart_ms >= GPS_STREAM_STALE_MS))
             {
-                ESP_LOGI(TAG, "GPS: using NMEA stream (speed, satellites, accuracy).");
-                nmea_misses = -1; // logged once
+                last_restart_ms = t;
+                if (++restarts > GPS_STREAM_MAX_RESTARTS)
+                {
+                    nmea_available = false;
+                    ESP_LOGW(TAG, "GPS: no NMEA from A9G; using AT+LOCATION instead.");
+                }
+                else
+                {
+                    a9g_gnss_stream_start();
+                }
+            }
+            if (nmea_available)
+                return;
+        }
+        else
+        {
+            restarts = 0;
+            gnss_detail_t gnss = {
+                .tracked = nmea.tracked,
+                .snr_avg = nmea.snr_avg,
+                .snr_max = nmea.snr_max
+            };
+            for (int i = 0; i < GNSS_SYSTEMS && i < A9G_GNSS_COUNT; i++)
+            {
+                gnss.used[i] = nmea.used[i];
+                gnss.view[i] = nmea.view[i];
+            }
+            device_state_set_gnss(&gnss);
+
+            if (!nmea_logged)
+            {
+                ESP_LOGI(TAG, "GPS: using the 1 Hz NMEA stream (speed, satellites, accuracy). Sentences: %s", nmea.types);
+                nmea_logged = true;
             }
 
             if (nmea.fix)
@@ -1062,32 +1420,52 @@ static void poll_gps(void)
                     .speed_kmh = nmea.speed_kmh,
                     .course_deg = nmea.course_deg,
                     .satellites = nmea.satellites,
+                    .sats_in_view = nmea.sats_in_view,
+                    .fix_dim = nmea.fix_dim,
                     .hdop = nmea.hdop
                 };
 
-                device_state_record_fix(nmea.lat, nmea.lon, &extra);
+                if (device_state_record_fix(nmea.lat, nmea.lon, &extra))
+                {
+                    on_background_fix(nmea.lat, nmea.lon, nmea.hdop);
+                }
                 result = A9G_GPS_FIX;
             }
             else
             {
-                device_state_set_gps_quality(nmea.satellites, nmea.hdop);
+                device_state_set_gps_quality(nmea.satellites, nmea.sats_in_view, nmea.hdop);
                 result = A9G_GPS_NO_FIX;
-            }
-        }
-        else if (sos_state != SOS_STATE_NORMAL)
-        {
-            return; // read was cut short for SOS; not an NMEA failure
-        }
-        else if (nmea_misses >= 0 && ++nmea_misses >= GPS_NMEA_MAX_MISSES)
-        {
-            nmea_available = false;
 
-            ESP_LOGW(TAG, "GPS: no NMEA from A9G; using AT+LOCATION instead.");
+                // Why there is no fix: no satellites yet, or fixes rejected
+                // by the quality checks (pins_config.h GPS_* limits).
+                static int64_t last_detail_ms = 0;
+                int64_t t = now_ms();
+                if (last_detail_ms == 0 || (t - last_detail_ms) >= 30000)
+                {
+                    last_detail_ms = t;
+                    ESP_LOGI(TAG, "GPS no fix: %d GGA (quality %d), %d used / %d in view "
+                                  "(GPS %d, BeiDou %d, GLONASS %d), signal %d dB-Hz avg / %d max on %d sats, "
+                                  "HDOP %.1f, %d rejected, RMC %s",
+                             nmea.gga, nmea.quality, nmea.satellites, nmea.sats_in_view,
+                             nmea.view[A9G_GNSS_GPS], nmea.view[A9G_GNSS_BEIDOU], nmea.view[A9G_GNSS_GLONASS],
+                             nmea.snr_avg, nmea.snr_max, nmea.tracked, nmea.hdop,
+                             nmea.rejected, nmea.rmc_valid ? "valid" : "not valid");
+                    ESP_LOGI(TAG, "GPS raw: %s | %s", nmea.raw_gga, nmea.raw_gsv);
+                }
+            }
         }
     }
 
-    if (!nmea_available || result == A9G_GPS_NO_RESPONSE)
+    if (!nmea_available)
     {
+        int64_t t = now_ms();
+        if (!uart_allowed ||
+            (last_location_poll_ms != 0 && t - last_location_poll_ms < GPS_PERIODIC_UPDATE_MS))
+        {
+            return;
+        }
+        last_location_poll_ms = t;
+
         double lat = 0.0;
         double lon = 0.0;
 
@@ -1098,9 +1476,10 @@ static void poll_gps(void)
                 AT_DEFAULT_TIMEOUT_MS
             );
 
-        if (result == A9G_GPS_FIX)
+        if (result == A9G_GPS_FIX &&
+            device_state_record_fix(lat, lon, NULL))
         {
-            device_state_record_fix(lat, lon, NULL);
+            on_background_fix(lat, lon, -1.0);
         }
     }
 
@@ -1171,20 +1550,45 @@ static void poll_cellular(void)
     last_registered = registered;
 
     device_state_set_cellular(sim, a9g_sim_status(), registered, csq);
+
+    // Serving cell, for network positioning later (one query a minute).
+    static int64_t last_cell_ms = 0;
+    int64_t t = now_ms();
+    if (registered && (last_cell_ms == 0 || t - last_cell_ms >= CELL_INFO_POLL_MS))
+    {
+        last_cell_ms = t;
+        a9g_cell_t cell;
+        if (a9g_get_cell(&cell))
+            device_state_set_cell(cell.mcc, cell.mnc, cell.lac, cell.cid);
+    }
 }
 
 static void poll_battery(void)
 {
     int pct = -1;
     int mv = -1;
+    int bcs = -1;
 
-    if (!a9g_get_battery(&pct, &mv))
+    bool ok =
+        a9g_get_battery(
+            &pct,
+            &mv,
+            &bcs
+        );
+
+    battery_update(
+        ok,
+        pct,
+        mv,
+        bcs
+    );
+
+    if (battery_reminder_due(now_ms()))
     {
-        pct = -1;
-        mv = -1;
+        buzzer_play(
+            BUZZER_LOW_BATTERY
+        );
     }
-
-    device_state_set_battery(pct, mv);
 }
 
 static void modem_task(
@@ -1192,10 +1596,10 @@ static void modem_task(
 {
     (void)arg;
 
-    int64_t last_gps_ms = 0;
     int64_t last_cellular_ms = 0;
     int64_t last_battery_ms = 0;
     bool announced = false;
+    bool error_announced = false;
 
     a9g_set_background_task();
 
@@ -1215,6 +1619,15 @@ static void modem_task(
             {
                 device_state_set_modem(false);
 
+                if (!error_announced)
+                {
+                    error_announced = true;
+
+                    buzzer_play(
+                        BUZZER_MODEM_ERROR
+                    );
+                }
+
                 ESP_LOGE(
                     TAG,
                     "A9G not responding. GPS/SMS/CALL unavailable; retrying in %d s.",
@@ -1232,7 +1645,8 @@ static void modem_task(
 
             modem_bring_up();
 
-            last_gps_ms = 0;
+            error_announced = false;
+
             last_cellular_ms = 0;
             last_battery_ms = 0;
 
@@ -1245,9 +1659,8 @@ static void modem_task(
                     "System ready. Press SOS to start emergency sequence."
                 );
 
-                beep(
-                    1,
-                    100
+                buzzer_play(
+                    BUZZER_BOOT
                 );
             }
         }
@@ -1258,6 +1671,9 @@ static void modem_task(
 
         if (sos_state != SOS_STATE_NORMAL)
         {
+            // Fresh fixes keep arriving for the SOS location; no commands.
+            poll_gps(false);
+
             vTaskDelay(
                 pdMS_TO_TICKS(200)
             );
@@ -1268,14 +1684,11 @@ static void modem_task(
         int64_t current_ms =
             now_ms();
 
-        // One subsystem per pass keeps each UART hold short.
-        if (last_gps_ms == 0 ||
-            (current_ms - last_gps_ms) >= GPS_PERIODIC_UPDATE_MS)
-        {
-            last_gps_ms = current_ms;
-            poll_gps();
-        }
-        else if (last_cellular_ms == 0 ||
+        // GNSS epochs every pass (no UART unless the stream needs a restart);
+        // then one modem query per pass keeps each UART hold short.
+        poll_gps(true);
+
+        if (last_cellular_ms == 0 ||
                  (current_ms - last_cellular_ms) >= MODEM_STATUS_POLL_MS)
         {
             last_cellular_ms = current_ms;
@@ -1287,6 +1700,10 @@ static void modem_task(
             last_battery_ms = current_ms;
             poll_battery();
         }
+
+#if GEOFENCE_ENABLED && GEOFENCE_SMS
+        send_pending_geofence_sms();
+#endif
 
         // -----------------------------------------
         // Detect a modem that stopped answering
@@ -1398,9 +1815,15 @@ void app_main(void)
 
     gpio_setup();
 
+    buzzer_init();
+
     device_state_init();
 
     init_nvs_and_boot_info();
+
+    // Safe zones and Wi-Fi places from the last download (needs NVS)
+    geofence_init();
+    wifi_locator_init();
 
     // Cloud and modem tasks subscribe to the task watchdog; a hang longer
     // than TASK_WDT_TIMEOUT_MS restarts the device.

@@ -28,7 +28,10 @@ This example demonstrates authenticated guardian reads and per-user guardian-loc
     "devices": {
       "beacon-01": {
         ".read": "auth != null",
-        ".write": true
+        ".write": true,
+        "geofences": {
+          ".read": true
+        }
       }
     },
     "guardians": {
@@ -44,6 +47,8 @@ This example demonstrates authenticated guardian reads and per-user guardian-loc
 }
 ```
 
+The `geofences` read rule lets the unauthenticated device download the safe zones; it also makes the zone centres public (see `USER_GUIDE.md` §4).
+
 For production, route device writes through a trusted backend or implement a proper device identity/authentication scheme, then remove `.write: true`. Do not use a shared secret embedded in public firmware as a long-term security boundary. Test rules in Firebase Rules Playground / Emulator before deploying.
 
 ## Database schema and update behavior
@@ -51,8 +56,10 @@ For production, route device writes through a trusted backend or implement a pro
 The firmware and website use device ID `beacon-01` and these paths:
 
 - `devices/beacon-01/live`: heartbeat replaced every 5 seconds while the device has Wi-Fi.
-- `devices/beacon-01/history`: new GPS fixes (last 50 shown on the map; no retention yet).
-- `devices/beacon-01/sos_alert`: current SOS alert; the Acknowledge button writes `active: false` and `acknowledgedAt`, which closes the banner in every signed-in session.
+- `devices/beacon-01/history`: new GPS fixes. The map shows the last 24 hours; older days are loaded one at a time from **Location history** (key-range queries, no index needed; no retention yet).
+- `devices/beacon-01/sos_alert`: current SOS alert, updated with SMS and call progress (`callState`: dialing, ringing, answered, ended, no_answer); the Acknowledge button writes `active: false` and `acknowledgedAt`, which closes the banner in every signed-in session.
+- `devices/beacon-01/geofences`: safe zones created in the **Safe zones** panel — circles (`lat`, `lng`, `radiusM`) or custom shapes (`type: "polygon"`, `points` as a flat `[lat, lng, …]` list, 3–16 corners), plus `name` and `enabled`.
+- `devices/beacon-01/geofence_alert` and `geofence_events`: written by the device when it leaves / returns to the zones; **Dismiss** writes `active: false`.
 - `guardians/<Firebase Auth UID>/location`: written after the guardian clicks **Show my location** on the map and grants permission.
 
 Every field, its type and writer are documented in [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md#firebase-data-model). Keep that file, `firmware/src/cloud_sync.c` and `js/services/liveDataService.js` in sync.
@@ -75,4 +82,4 @@ Location is sensitive personal information. Share it only with informed consent,
 
 ## Status and limitations
 
-What is implemented, what has been verified on hardware, known issues, and planned work are tracked in [`docs/TASKS.md`](../docs/TASKS.md). Not implemented: continuous/background guardian location, push notifications, geofencing, multi-device selection, and cellular data upload.
+What is implemented, what has been verified on hardware, known issues, and planned work are tracked in [`docs/TASKS.md`](../docs/TASKS.md). Place names come from OpenStreetMap Nominatim (no key; at most one request per second, cached in the browser; coordinates are sent to that service). Browser alerts (**Enable browser alerts**) work only while the dashboard tab is open. Not implemented: continuous/background guardian location, push notifications to a closed browser or phone (FCM), multi-device selection, and cellular data upload.

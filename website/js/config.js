@@ -50,7 +50,18 @@ export const APP_CONFIG = {
     tileUrlDark: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
     tileAttribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors',
     subdomains: [],
-    maxHistoryPoints: 50
+    // The live trail on the map covers this many hours; older days are
+    // opened from "Location history" one day at a time.
+    trailHours: 24,
+    // Safety cap on points drawn for one trail (a day holds at most
+    // ~5,800 points: one per 15 s).
+    maxTrailPoints: 6000
+  },
+
+  // Feature switches. developerMode: offer "Developer mode" in Settings
+  // (set false for production builds to remove the option entirely).
+  features: {
+    developerMode: true
   },
 
   // Mock location simulation interval (ms)

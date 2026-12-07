@@ -12,6 +12,8 @@
    ========================================================= */
 
 import { APP_CONFIG } from "../config.js";
+import { MAX_POLYGON_POINTS, centroid } from "./geometry.js";
+import { parseRefAps, parseScan } from "./wifiLocator.js";
 
 const listeners = {
   telemetry: [],
@@ -19,7 +21,12 @@ const listeners = {
   sos: [],
   sosCleared: [],
   parentLocation: [],
-  connection: []
+  connection: [],
+  geofences: [],
+  geofenceAlert: [],
+  geofenceAlertCleared: [],
+  geofenceEvents: [],
+  places: []
 };
 
 function baseState() {
@@ -37,9 +44,20 @@ function baseState() {
     speed: null,
     course: null,
     satellites: null,
+    satsInView: null,
+    fixType: null,
+    accuracyM: null,
+    source: null,
+    moving: null,
+    wifi: null,
+    wifiFix: null,
+    gnss: null,
     hdop: null,
     battery: null,
     batteryMv: null,
+    charging: null,
+    noBattery: false,
+    batteryLow: false,
     signal: null,
     gsmCsq: null,
     simReady: null,
@@ -53,8 +71,123 @@ function baseState() {
     heartbeatSec: null,
     diag: null,
     sosActive: false,
+    geofence: null,
+    raw: null,
     timestamp: null
   };
+}
+
+// Device-reported safe-zone state; null for firmware without geofencing.
+function normalizeGeofenceState(value) {
+  if (!value || typeof value !== "object" || typeof value.state !== "string") return null;
+  return {
+    state: value.state,
+    zone: toText(value.zone),
+    distanceM: toNumber(value.distanceM)
+  };
+}
+
+// Polygon corners are stored flat ([lat, lng, lat, lng, ...]) so the
+// firmware can parse them without a JSON library.
+function polygonPoints(flat) {
+  const values = Array.isArray(flat) ? flat : Object.values(flat || {});
+  const points = [];
+  for (let i = 0; i + 1 < values.length; i += 2) {
+    const lat = toNumber(values[i]);
+    const lng = toNumber(values[i + 1]);
+    if (!validCoordinates(lat, lng)) return null;
+    points.push([lat, lng]);
+  }
+  return points.length >= 3 && points.length <= MAX_POLYGON_POINTS ? points : null;
+}
+
+// Per-system satellites and signal strength (firmware 1.3.1+).
+const GNSS_SYSTEMS = [["gps", "GPS"], ["bds", "BeiDou"], ["glo", "GLONASS"], ["gal", "Galileo"], ["other", "Other"]];
+
+function normalizeGnss(value) {
+  if (!value || typeof value !== "object") return null;
+  const systems = GNSS_SYSTEMS
+    .map(([key, label]) => ({ label, used: toNumber(value[`${key}Used`]), view: toNumber(value[`${key}View`]) }))
+    .filter((s) => s.view != null || s.used != null);
+  return {
+    systems,
+    tracked: toNumber(value.tracked),
+    snrAvg: toNumber(value.snrAvg),
+    snrMax: toNumber(value.snrMax)
+  };
+}
+
+// Nearby Wi-Fi uploaded by the device (firmware 1.5+).
+function normalizeWifi(value) {
+  if (!value || typeof value !== "object") return null;
+  return {
+    scan: parseScan(value.scan),
+    scanAgeSec: toNumber(value.scanAgeSec),
+    count: toNumber(value.count),
+    places: toText(value.places)
+  };
+}
+
+// The device's own Wi-Fi match (when it can read the places).
+function normalizeWifiFix(value) {
+  if (!value || typeof value !== "object") return null;
+  const lat = toNumber(value.lat);
+  const lng = toNumber(value.lng);
+  if (!validCoordinates(lat, lng)) return null;
+  return {
+    place: toText(value.place) || "Place",
+    lat,
+    lng,
+    accuracyM: toNumber(value.accuracyM),
+    confidence: toNumber(value.confidence),
+    exact: value.exact === true,
+    by: "device"
+  };
+}
+
+function placeList(data) {
+  return Object.entries(data || {}).map(([id, p]) => {
+    const lat = toNumber(p?.lat);
+    const lng = toNumber(p?.lng);
+    if (!validCoordinates(lat, lng)) return null;
+    return {
+      id,
+      name: toText(p.name) || "Place",
+      lat,
+      lng,
+      radiusM: toNumber(p.radiusM) || 15,
+      samples: toNumber(p.samples),
+      aps: parseRefAps(p.aps),
+      createdAt: normalizeTimestamp(p.createdAt)
+    };
+  }).filter(Boolean).sort((a, b) => a.name.localeCompare(b.name) || (a.createdAt || 0) - (b.createdAt || 0));
+}
+
+function normalizeZone(id, zone) {
+  const base = {
+    id,
+    name: toText(zone?.name) || "Safe zone",
+    enabled: zone?.enabled !== false
+  };
+
+  if (zone?.type === "polygon") {
+    const points = polygonPoints(zone.points);
+    if (!points) return null;
+    return { ...base, type: "polygon", points, ...centroid(points) };
+  }
+
+  const lat = toNumber(zone?.lat);
+  const lng = toNumber(zone?.lng);
+  const radiusM = toNumber(zone?.radiusM);
+  if (!validCoordinates(lat, lng) || radiusM == null || radiusM <= 0) return null;
+  return { ...base, type: "circle", lat, lng, radiusM };
+}
+
+function zoneList(data) {
+  return Object.entries(data || {})
+    .map(([id, zone]) => normalizeZone(id, zone))
+    .filter(Boolean)
+    .sort((a, b) => a.name.localeCompare(b.name));
 }
 
 let liveState = baseState();
@@ -67,11 +200,30 @@ let pollTimers = [];
 let activeRefs = [];
 let parentLocationRef = null;
 let sosIsActive = false;
+let geofenceAlertActive = false;
 let historyFlushPending = false;
 let lifecycleBound = false;
 
 const deviceId = () => APP_CONFIG.device.id;
-const maxHistory = () => APP_CONFIG.map.maxHistoryPoints || 50;
+const trailMs = () => (APP_CONFIG.map.trailHours || 24) * 3600 * 1000;
+const maxTrailPoints = () => APP_CONFIG.map.maxTrailPoints || 6000;
+let historyPruneTimer = null;
+
+// History keys are Firebase push IDs (server POST, or made by the device
+// from SNTP time): the first 8 characters encode the time in milliseconds,
+// so a key range selects a time range without an index and without
+// downloading older points.
+const PUSH_CHARS = "-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
+
+export function pushKeyForTime(ms) {
+  let key = "";
+  let t = Math.max(0, Math.floor(ms));
+  for (let i = 0; i < 8; i++) {
+    key = PUSH_CHARS[t % 64] + key;
+    t = Math.floor(t / 64);
+  }
+  return key;
+}
 
 function emit(type, payload) {
   listeners[type].forEach((cb) => cb(payload));
@@ -168,10 +320,25 @@ function bindLifecycle() {
   window.addEventListener("focus", refreshFreshness);
 }
 
+function sortPoints(points) {
+  return points.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0) || (a.key < b.key ? -1 : 1));
+}
+
 function historyList() {
-  return [...historyByKey.values()]
-    .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0) || (a.key < b.key ? -1 : 1))
-    .slice(-maxHistory());
+  return sortPoints([...historyByKey.values()]).slice(-maxTrailPoints());
+}
+
+// Drops points that aged out of the trail window (checked every minute).
+function pruneHistory() {
+  const cutoff = serverNow() - trailMs();
+  let removed = false;
+  historyByKey.forEach((point, key) => {
+    if (point.timestamp && point.timestamp < cutoff) {
+      historyByKey.delete(key);
+      removed = true;
+    }
+  });
+  if (removed) scheduleHistoryEmit();
 }
 
 // Child events arrive one by one; deliver them to the UI once per frame.
@@ -246,6 +413,26 @@ export const liveDataService = {
     callback({ ...connection });
   },
 
+  onGeofences(callback) {
+    listeners.geofences.push(callback);
+  },
+
+  onGeofenceAlert(callback) {
+    listeners.geofenceAlert.push(callback);
+  },
+
+  onGeofenceAlertCleared(callback) {
+    listeners.geofenceAlertCleared.push(callback);
+  },
+
+  onGeofenceEvents(callback) {
+    listeners.geofenceEvents.push(callback);
+  },
+
+  onPlaces(callback) {
+    listeners.places.push(callback);
+  },
+
   start() {
     bindLifecycle();
     const hasSdk = window.firebase && firebase.apps?.length > 0 && APP_CONFIG.backend?.firebase?.apiKey;
@@ -291,10 +478,15 @@ export const liveDataService = {
         liveState = baseState();
         historyByKey = new Map();
         sosIsActive = false;
+        geofenceAlertActive = false;
         refreshFreshness();
         publishTelemetry();
         emit("history", []);
         emit("sosCleared", null);
+        emit("geofences", []);
+        emit("geofenceEvents", []);
+        emit("places", []);
+        emit("geofenceAlertCleared", null);
         setConnection("signed-out", "Sign in to view live device data");
         return;
       }
@@ -323,9 +515,9 @@ export const liveDataService = {
     activeRefs.push(live);
 
     // Child events deliver only what changed: one new point per update
-    // instead of the whole window.
+    // instead of the whole window. Only the trail window is downloaded.
     historyByKey = new Map();
-    const history = db.ref(`${base}/history`).limitToLast(maxHistory());
+    const history = db.ref(`${base}/history`).orderByKey().startAt(pushKeyForTime(serverNow() - trailMs()));
     history.on("child_added", (snap) => {
       const point = normalizePoint(snap.key, snap.val());
       if (point) {
@@ -339,10 +531,39 @@ export const liveDataService = {
     activeRefs.push(history);
     // An empty history never fires child_added; make the empty state visible.
     scheduleHistoryEmit();
+    clearInterval(historyPruneTimer);
+    historyPruneTimer = setInterval(pruneHistory, 60000);
 
     const sos = db.ref(`${base}/sos_alert`);
     sos.on("value", (snap) => this.processSosSnapshot(snap.val()), onError(`${base}/sos_alert`));
     activeRefs.push(sos);
+
+    const zones = db.ref(`${base}/geofences`);
+    zones.on("value", (snap) => emit("geofences", zoneList(snap.val())), onError(`${base}/geofences`));
+    activeRefs.push(zones);
+
+    const places = db.ref(`${base}/places`);
+    places.on("value", (snap) => emit("places", placeList(snap.val())), onError(`${base}/places`));
+    activeRefs.push(places);
+
+    const zoneAlert = db.ref(`${base}/geofence_alert`);
+    zoneAlert.on("value", (snap) => this.processGeofenceAlert(snap.val()), onError(`${base}/geofence_alert`));
+    activeRefs.push(zoneAlert);
+
+    const zoneEvents = db.ref(`${base}/geofence_events`).limitToLast(5);
+    zoneEvents.on("value", (snap) => {
+      const events = Object.entries(snap.val() || {}).map(([key, e]) => ({
+        key,
+        type: e?.type === "enter" ? "enter" : "exit",
+        zone: toText(e?.zone) || "Safe zone",
+        lat: toNumber(e?.lat),
+        lng: toNumber(e?.lng),
+        timestamp: normalizeTimestamp(e?.timestamp),
+        detectedAgoSec: toNumber(e?.detectedAgoSec)
+      }));
+      emit("geofenceEvents", events.reverse());
+    }, onError(`${base}/geofence_events`));
+    activeRefs.push(zoneEvents);
   },
 
   detachDeviceListeners() {
@@ -387,9 +608,16 @@ export const liveDataService = {
 
     const pollLive = async () => {
       try {
-        const [live, sos] = await Promise.all([get(`${base}/live.json`), get(`${base}/sos_alert.json`)]);
+        const [live, sos, zones, zoneAlert] = await Promise.all([
+          get(`${base}/live.json`),
+          get(`${base}/sos_alert.json`),
+          get(`${base}/geofences.json`),
+          get(`${base}/geofence_alert.json`)
+        ]);
         this.processTelemetry(live);
         this.processSosSnapshot(sos);
+        emit("geofences", zoneList(zones));
+        this.processGeofenceAlert(zoneAlert);
         setConnection("live", "Connected (REST polling)");
       } catch (error) {
         setConnection("denied", friendlyError(error, `devices/${deviceId()}`));
@@ -398,7 +626,8 @@ export const liveDataService = {
 
     const pollHistory = async () => {
       try {
-        this.processHistory(await get(`${base}/history.json?orderBy="$key"&limitToLast=${maxHistory()}`));
+        const start = JSON.stringify(pushKeyForTime(serverNow() - trailMs()));
+        this.processHistory(await get(`${base}/history.json?orderBy="$key"&startAt=${encodeURIComponent(start)}`));
       } catch {
         // Reported by pollLive.
       }
@@ -439,9 +668,20 @@ export const liveDataService = {
       speed: toNumber(data.speed),
       course: toNumber(data.course),
       satellites: toNumber(data.satellites),
+      satsInView: toNumber(data.satsInView),
+      fixType: toText(data.fixType),
+      accuracyM: toNumber(data.accuracyM),
+      source: toText(data.source),
+      moving: toBool(data.moving),
+      wifi: normalizeWifi(data.wifi),
+      wifiFix: normalizeWifiFix(data.wifiFix),
+      gnss: normalizeGnss(data.gnss),
       hdop: toNumber(data.hdop),
       battery: toNumber(data.battery),
       batteryMv: toNumber(data.batteryMv),
+      charging: toBool(data.charging),
+      noBattery: data.noBattery === true,
+      batteryLow: data.batteryLow === true,
       signal: toText(data.signal),
       gsmCsq: toNumber(data.gsmCsq),
       simReady: toBool(data.simReady),
@@ -455,6 +695,8 @@ export const liveDataService = {
       heartbeatSec: toNumber(data.heartbeatSec),
       diag,
       sosActive: data.sosActive === true,
+      geofence: normalizeGeofenceState(data.geofence),
+      raw: data,
       timestamp: normalizeTimestamp(data.timestamp),
       status: "Offline"
     };
@@ -462,6 +704,31 @@ export const liveDataService = {
 
     publishTelemetry();
     refreshFreshness();
+  },
+
+  // All points of [startMs, endMs) for the day view, oldest first. Resolves
+  // to [] when nothing was recorded; rejects on a read error.
+  async loadHistoryRange(startMs, endMs) {
+    const startKey = pushKeyForTime(startMs);
+    const endKey = pushKeyForTime(endMs); // shorter than any 20-char key with this prefix
+    let data;
+    if (window.firebase && firebase.apps?.length > 0) {
+      const snap = await firebase.database()
+        .ref(`devices/${deviceId()}/history`)
+        .orderByKey().startAt(startKey).endAt(endKey)
+        .once("value");
+      data = snap.val();
+    } else {
+      const dbUrl = (APP_CONFIG.backend?.firebase?.databaseURL || "").replace(/\/+$/, "");
+      const q = `orderBy=${encodeURIComponent('"$key"')}&startAt=${encodeURIComponent(JSON.stringify(startKey))}&endAt=${encodeURIComponent(JSON.stringify(endKey))}`;
+      const res = await fetch(`${dbUrl}/devices/${deviceId()}/history.json?${q}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      data = await res.json();
+    }
+    const points = Object.entries(data || {})
+      .map(([key, value]) => normalizePoint(key, value))
+      .filter((p) => p && (p.timestamp == null || (p.timestamp >= startMs && p.timestamp < endMs)));
+    return sortPoints(points);
   },
 
   // Whole-window replacement (REST polling and tests).
@@ -501,9 +768,40 @@ export const liveDataService = {
       locationSource: hasLocation ? (sosData.locationSource || "current") : "none",
       smsSent: toBool(sosData.smsSent),
       callStarted: toBool(sosData.callStarted),
+      callState: toText(sosData.callState),
+      callAnswered: toBool(sosData.callAnswered),
+      callGuardian: toNumber(sosData.callGuardian),
+      callDurationSec: toNumber(sosData.callDurationSec),
       lat: hasLocation ? lat : null,
-      lng: hasLocation ? lng : null
+      lng: hasLocation ? lng : null,
+      raw: sosData
     });
+  },
+
+  processGeofenceAlert(data) {
+    if (data?.active === true) {
+      geofenceAlertActive = true;
+      const lat = toNumber(data.lat);
+      const lng = toNumber(data.lng);
+      const hasLocation = validCoordinates(lat, lng);
+      emit("geofenceAlert", {
+        eventId: data.eventId || null,
+        source: "device",
+        deviceName: data.deviceName || APP_CONFIG.device.name,
+        zone: toText(data.zone) || "Safe zone",
+        distanceM: toNumber(data.distanceM),
+        timestamp: normalizeTimestamp(data.timestamp) || Date.now(),
+        detectedAgoSec: toNumber(data.detectedAgoSec),
+        returned: data.returned === true,
+        returnedAt: normalizeTimestamp(data.returnedAt),
+        lat: hasLocation ? lat : null,
+        lng: hasLocation ? lng : null,
+        raw: data
+      });
+    } else if (geofenceAlertActive) {
+      geofenceAlertActive = false;
+      emit("geofenceAlertCleared", null);
+    }
   },
 
   // -------------------------------------------------------
@@ -555,11 +853,163 @@ export const liveDataService = {
     }
   },
 
+  // Creates a zone (no id) or updates one. Returns true when saved. The
+  // device reads name/lat/lng/radiusM/enabled (see docs/ARCHITECTURE.md).
+  async saveGeofence({ id, name, type = "circle", lat, lng, radiusM, points, enabled = true }) {
+    if (!window.firebase || !firebase.apps?.length) return false;
+    const base = firebase.database().ref(`devices/${deviceId()}/geofences`);
+    const round = (v) => Number(v.toFixed(6));
+    const polygon = type === "polygon";
+    const center = polygon ? centroid(points) : { lat, lng };
+    // null removes the other shape's fields when a zone changes shape.
+    const zone = {
+      name: String(name || "Safe zone").slice(0, 24),
+      type: polygon ? "polygon" : "circle",
+      lat: round(center.lat),
+      lng: round(center.lng),
+      radiusM: polygon ? null : Math.round(radiusM),
+      points: polygon ? points.flatMap(([pLat, pLng]) => [round(pLat), round(pLng)]) : null,
+      enabled: Boolean(enabled),
+      updatedAt: firebase.database.ServerValue.TIMESTAMP
+    };
+    try {
+      if (id) {
+        await base.child(id).update(zone);
+      } else {
+        await base.push({ ...zone, createdAt: firebase.database.ServerValue.TIMESTAMP });
+      }
+      return true;
+    } catch (error) {
+      console.error("Could not save safe zone:", error);
+      return false;
+    }
+  },
+
+  // One surveyed reference point (a place may have several).
+  async savePlace({ name, lat, lng, radiusM = 15, samples, apsText }) {
+    if (!window.firebase || !firebase.apps?.length) return false;
+    try {
+      await firebase.database().ref(`devices/${deviceId()}/places`).push({
+        name: String(name || "Place").slice(0, 23),
+        lat: Number(lat.toFixed(6)),
+        lng: Number(lng.toFixed(6)),
+        radiusM: Math.round(radiusM),
+        samples,
+        aps: apsText,
+        createdAt: firebase.database.ServerValue.TIMESTAMP
+      });
+      return true;
+    } catch (error) {
+      console.error("Could not save the place:", error);
+      return false;
+    }
+  },
+
+  // Shared device settings (devices/<id>/settings), e.g. historyDays.
+  async loadSettings() {
+    if (!window.firebase || !firebase.apps?.length) return {};
+    try {
+      const snap = await firebase.database().ref(`devices/${deviceId()}/settings`).once("value");
+      return snap.val() || {};
+    } catch (error) {
+      console.warn("Could not read settings:", error);
+      return {};
+    }
+  },
+
+  async saveSettings(values) {
+    if (!window.firebase || !firebase.apps?.length) return false;
+    try {
+      await firebase.database().ref(`devices/${deviceId()}/settings`).update(values);
+      return true;
+    } catch (error) {
+      console.error("Could not save settings:", error);
+      return false;
+    }
+  },
+
+  // Deletes history points older than beforeMs (all when beforeMs is
+  // Infinity), 400 keys per write so large histories do not time out.
+  // Returns the number deleted, or -1 on error.
+  async purgeHistory(beforeMs) {
+    if (!window.firebase || !firebase.apps?.length) return -1;
+    const ref = firebase.database().ref(`devices/${deviceId()}/history`);
+    let deleted = 0;
+    try {
+      for (let round = 0; round < 50; round++) {
+        let query = ref.orderByKey().limitToFirst(400);
+        if (Number.isFinite(beforeMs)) query = query.endAt(pushKeyForTime(beforeMs));
+        const snap = await query.once("value");
+        const keys = Object.keys(snap.val() || {});
+        if (!keys.length) break;
+        await ref.update(Object.fromEntries(keys.map((k) => [k, null])));
+        deleted += keys.length;
+        if (keys.length < 400) break;
+      }
+      return deleted;
+    } catch (error) {
+      console.error("Could not delete history:", error);
+      return -1;
+    }
+  },
+
+  async deletePlace(id) {
+    if (!window.firebase || !firebase.apps?.length || !id) return false;
+    try {
+      await firebase.database().ref(`devices/${deviceId()}/places/${id}`).remove();
+      return true;
+    } catch (error) {
+      console.error("Could not delete the place:", error);
+      return false;
+    }
+  },
+
+  async setGeofenceEnabled(id, enabled) {
+    if (!window.firebase || !firebase.apps?.length || !id) return false;
+    try {
+      await firebase.database().ref(`devices/${deviceId()}/geofences/${id}`).update({
+        enabled: Boolean(enabled),
+        updatedAt: firebase.database.ServerValue.TIMESTAMP
+      });
+      return true;
+    } catch (error) {
+      console.error("Could not update safe zone:", error);
+      return false;
+    }
+  },
+
+  async deleteGeofence(id) {
+    if (!window.firebase || !firebase.apps?.length || !id) return false;
+    try {
+      await firebase.database().ref(`devices/${deviceId()}/geofences/${id}`).remove();
+      return true;
+    } catch (error) {
+      console.error("Could not delete safe zone:", error);
+      return false;
+    }
+  },
+
+  async acknowledgeGeofenceAlert() {
+    if (!window.firebase || !firebase.apps?.length) return false;
+    try {
+      await firebase.database().ref(`devices/${deviceId()}/geofence_alert`).update({
+        active: false,
+        acknowledgedAt: firebase.database.ServerValue.TIMESTAMP
+      });
+      geofenceAlertActive = false;
+      return true;
+    } catch (error) {
+      console.error("Could not acknowledge safe-zone alert:", error);
+      return false;
+    }
+  },
+
   stop() {
     this.detachDeviceListeners();
     this.detachParentListener();
     pollTimers.forEach(clearInterval);
     pollTimers = [];
+    clearInterval(historyPruneTimer);
     freshnessTimers.forEach(clearTimeout);
     freshnessTimers = [];
   }

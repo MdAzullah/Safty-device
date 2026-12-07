@@ -18,7 +18,7 @@ Guardian Beacon is a wearable/portable child-safety tracker built as a mini proj
 |---|---|
 | ESP32 DevKit (DOIT DevKit V1, ESP32 rev 3.1, 4 MB flash) | Main controller, Wi-Fi uplink, HTTPS client |
 | AI-Thinker A9G board | GPS, 2G GSM (SMS, voice call); AT commands over UART2 at 9600 baud |
-| Push button (GPIO 4 → GND), LED (GPIO 2), buzzer (GPIO 5) | SOS input and local feedback |
+| Push button (GPIO 4 → GND), LED (GPIO 2), buzzer (GPIO 23, active by default) | SOS input and local feedback (beep patterns per event) |
 | SIM card | Must be on an operator with a **2G** network (Airtel works; Jio does not) |
 
 Full wiring and power notes: `USER_GUIDE.md` §2.
@@ -39,6 +39,9 @@ Full wiring and power notes: `USER_GUIDE.md` §2.
 - **Heartbeat-based presence.** The device writes `/live` every 5 s; the website derives Online / Delayed / Offline from the server timestamp age. Firebase `onDisconnect` is not available to a REST client.
 - **Independent subsystems.** Modem, GPS, SIM, battery, and Wi-Fi are polled and reported separately so one failure never hides the others.
 - **SOS never waits on the network.** The alert is queued to the cloud task and retried until delivered; the SMS/call sequence runs in parallel.
+- **Fastest path to a human.** SOS uses the modem task's recent GPS fix instead of waiting for a new one, sends a one-segment SMS, then calls and follows the call (`AT+CLCC`) so an unanswered call moves on to the second guardian.
+- **Safe zones are checked on the device.** Leaving home usually means leaving home Wi-Fi, so the modem task evaluates every fix and alerts by SMS; Firebase gets the event when Wi-Fi returns. The dashboard checks zones itself only when the device does not report a zone state.
+- **Place names come from OpenStreetMap Nominatim** in the browser (free, no key, max 1 request/s, cached). The device never geocodes.
 - **Server timestamps everywhere** to avoid device/browser clock problems.
 
 ## Constraints

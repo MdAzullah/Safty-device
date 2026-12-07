@@ -18,6 +18,21 @@
     })();
   </script>
 
+  <!-- If the app script fails to start (for example a stale cached file after
+       an update), say so instead of staying on "Connecting" forever. -->
+  <script>
+    window.addEventListener("load", function () {
+      setTimeout(function () {
+        if (window.__appStarted) return;
+        var box = document.createElement("div");
+        box.className = "load-error";
+        box.setAttribute("role", "alert");
+        box.textContent = "The page did not start. Press Ctrl+Shift+R (hard refresh) to load the latest version. If it keeps happening, check your internet connection.";
+        document.body.appendChild(box);
+      }, 8000);
+    });
+  </script>
+
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link
@@ -54,6 +69,15 @@
     <symbol id="i-gps" viewBox="0 0 24 24"><path d="M12 21s-6.5-5.8-6.5-11a6.5 6.5 0 0 1 13 0c0 5.2-6.5 11-6.5 11z" /><circle cx="12" cy="10" r="2.3" /></symbol>
     <symbol id="i-logout" viewBox="0 0 24 24"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3" /><path d="M10 16l-4-4 4-4M6 12h10" /></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" /></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" /></symbol>
+    <symbol id="i-zone" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" stroke-dasharray="3 2.6" /><circle cx="12" cy="12" r="2.2" /></symbol>
+    <symbol id="i-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="1.5" fill="currentColor" /></symbol>
+    <symbol id="i-polygon" viewBox="0 0 24 24"><path d="M5 8 11 4l8 5-2 10-11 1z" /><circle cx="5" cy="8" r="1.4" fill="currentColor" /><circle cx="19" cy="9" r="1.4" fill="currentColor" /><circle cx="6" cy="20" r="1.4" fill="currentColor" /></symbol>
+    <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="2" /><path d="M3.5 10h17M8 3v4M16 3v4" /></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6" /><circle cx="12" cy="12" r="6.5" /></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M13.5 4l-3 16" /></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15L6 16z" /><path d="M10 20.5a2 2 0 0 0 4 0" /></symbol>
   </svg>
 
   <a class="skip-link" href="#panel">Skip to device status</a>
@@ -83,22 +107,46 @@
         </div>
       </div>
 
+      <a class="icon-btn" id="btnDevPage" href="developer.html" aria-label="Open the developer page" title="Developer page (device check)" hidden>
+        <svg aria-hidden="true"><use href="#i-code" /></svg>
+      </a>
+
+      <button class="icon-btn" id="btnSettings" type="button" aria-label="Settings" title="Settings" aria-haspopup="dialog">
+        <svg aria-hidden="true"><use href="#i-gear" /></svg>
+      </button>
+
       <button class="icon-btn" id="themeToggleBtn" type="button" aria-label="Switch to dark theme" title="Switch theme">
         <svg aria-hidden="true"><use id="themeIcon" href="#i-moon" /></svg>
       </button>
     </div>
   </header>
 
-  <div class="sos-banner" id="sosBanner" role="alert" hidden>
-    <div class="sos-inner">
-      <svg class="sos-icon" aria-hidden="true"><use href="#i-alert" /></svg>
-      <div class="sos-text">
-        <strong id="sosTitle">SOS alert</strong>
-        <span id="sosSub"></span>
+  <div class="banners">
+    <div class="sos-banner" id="sosBanner" role="alert" hidden>
+      <div class="sos-inner">
+        <svg class="sos-icon" aria-hidden="true"><use href="#i-alert" /></svg>
+        <div class="sos-text">
+          <strong id="sosTitle">SOS alert</strong>
+          <span id="sosSub"></span>
+        </div>
+        <div class="sos-actions">
+          <button class="btn btn-sm btn-on-danger-ghost" id="sosLocate" type="button">Show on map</button>
+          <button class="btn btn-sm btn-on-danger" id="sosAck" type="button">Acknowledge</button>
+        </div>
       </div>
-      <div class="sos-actions">
-        <button class="btn btn-sm btn-on-danger-ghost" id="sosLocate" type="button">Show on map</button>
-        <button class="btn btn-sm btn-on-danger" id="sosAck" type="button">Acknowledge</button>
+    </div>
+
+    <div class="sos-banner zone-banner" id="zoneBanner" role="alert" hidden>
+      <div class="sos-inner">
+        <svg class="sos-icon" aria-hidden="true"><use href="#i-zone" /></svg>
+        <div class="sos-text">
+          <strong id="zoneBannerTitle">Left a safe zone</strong>
+          <span id="zoneBannerSub"></span>
+        </div>
+        <div class="sos-actions">
+          <button class="btn btn-sm btn-on-warn-ghost" id="zoneLocate" type="button">Show on map</button>
+          <button class="btn btn-sm btn-on-warn" id="zoneAck" type="button">Dismiss</button>
+        </div>
       </div>
     </div>
   </div>
@@ -118,11 +166,18 @@
 
       <div class="map-legend" aria-hidden="true">
         <span><i class="lg lg-device"></i>Device</span>
-        <span><i class="lg lg-trail"></i>Recent path</span>
+        <span><i class="lg lg-trail"></i><span id="legendTrail">Path (24 h)</span></span>
+        <span><i class="lg lg-zone"></i>Safe zone</span>
         <span><i class="lg lg-you"></i>You</span>
       </div>
 
       <div class="map-message" id="parentLocationStatus" role="status" aria-live="polite" hidden></div>
+
+      <div class="history-mode" id="historyMode" role="status" hidden>
+        <svg aria-hidden="true"><use href="#i-calendar" /></svg>
+        <span id="historyModeText"></span>
+        <button class="btn btn-sm btn-secondary" id="historyModeBack" type="button">Back to live</button>
+      </div>
 
       <div class="signin-overlay" id="signinOverlay" hidden>
         <form class="signin-card" id="signinForm" novalidate>
@@ -160,17 +215,32 @@
       </section>
 
       <section class="panel-section">
-        <h2 class="section-title">Location</h2>
+        <div class="section-head">
+          <h2 class="section-title">Location</h2>
+          <span class="badge loc-source" id="locSource" data-tone="neutral" hidden></span>
+        </div>
         <div class="coords">
           <span class="coords-value mono" id="statCoords">—</span>
           <button class="icon-btn icon-btn-sm" id="btnCopyCoords" type="button" aria-label="Copy coordinates" title="Copy coordinates" disabled>
             <svg aria-hidden="true"><use href="#i-copy" /></svg>
           </button>
         </div>
+        <p class="place" id="statPlace" data-state="none" hidden>
+          <svg class="place-icon" aria-hidden="true"><use href="#i-gps" /></svg>
+          <span id="statPlaceText"></span>
+        </p>
+        <p class="place" id="statWifi" hidden>
+          <svg class="place-icon" aria-hidden="true"><use href="#i-wifi" /></svg>
+          <span id="statWifiText"></span>
+        </p>
         <dl class="metrics">
           <div class="metric">
             <dt>GPS</dt>
             <dd id="statGps">—</dd>
+          </div>
+          <div class="metric">
+            <dt>Satellites</dt>
+            <dd id="statSats" title="Used in the fix / visible to the receiver">—</dd>
           </div>
           <div class="metric">
             <dt>Speed</dt>
@@ -181,6 +251,7 @@
             <dd id="statAccuracy">—</dd>
           </div>
         </dl>
+        <p class="gnss-detail" id="statGnss" data-tone="neutral" hidden></p>
       </section>
 
       <section class="panel-section">
@@ -227,11 +298,105 @@
         </div>
       </section>
 
-      <section class="panel-section">
+      <section class="panel-section" aria-labelledby="zonesTitle">
         <div class="section-head">
-          <h2 class="section-title">Recent locations</h2>
+          <h2 class="section-title" id="zonesTitle">Safe zones</h2>
+          <button class="btn btn-ghost btn-sm" id="btnAddZone" type="button">
+            <svg aria-hidden="true"><use href="#i-plus" /></svg>Add zone
+          </button>
+        </div>
+        <p class="zone-status" id="zoneStatus" data-tone="neutral" role="status" aria-live="polite"></p>
+        <ul class="zones" id="zoneList" hidden></ul>
+
+        <form class="zone-form" id="zoneForm" novalidate hidden>
+          <div class="segmented" id="zoneShape" role="radiogroup" aria-label="Zone shape">
+            <button type="button" role="radio" aria-checked="true" class="is-active" data-shape="circle">
+              <svg aria-hidden="true"><use href="#i-circle" /></svg>Circle
+            </button>
+            <button type="button" role="radio" aria-checked="false" data-shape="polygon">
+              <svg aria-hidden="true"><use href="#i-polygon" /></svg>Custom shape
+            </button>
+          </div>
+          <p class="zone-form-hint" id="zoneFormHint" aria-live="polite"></p>
+          <label class="field">
+            <span class="field-label">Name</span>
+            <input id="zoneName" type="text" maxlength="24" autocomplete="off" placeholder="Home, School…">
+          </label>
+          <label class="field" id="zoneRadiusField">
+            <span class="field-label">Radius <output id="zoneRadiusOut" for="zoneRadius">200 m</output></span>
+            <input id="zoneRadius" type="range" min="25" max="5000" step="25" value="200">
+          </label>
+          <div class="zone-poly-tools" id="zonePolyTools" hidden>
+            <button class="btn btn-secondary btn-sm" id="zoneUndo" type="button">Undo corner</button>
+            <button class="btn btn-secondary btn-sm" id="zoneClear" type="button">Clear corners</button>
+          </div>
+          <div class="zone-form-actions">
+            <button class="btn btn-ghost btn-sm" id="zoneUseDevice" type="button">
+              <svg aria-hidden="true"><use href="#i-target" /></svg>Use device location
+            </button>
+            <div class="zone-form-buttons">
+              <button class="btn btn-secondary btn-sm" id="zoneCancel" type="button">Cancel</button>
+              <button class="btn btn-primary btn-sm" id="zoneSave" type="submit">Save zone</button>
+            </div>
+          </div>
+        </form>
+
+        <ol class="zone-events" id="zoneEvents" aria-label="Recent safe-zone events" hidden></ol>
+        <p class="zone-note">When the device leaves every zone it texts the first guardian and alerts this page.</p>
+      </section>
+
+      <section class="panel-section" aria-labelledby="placesTitle">
+        <div class="section-head">
+          <h2 class="section-title" id="placesTitle">Indoor places (Wi-Fi)</h2>
+          <button class="btn btn-ghost btn-sm" id="btnAddPlace" type="button">
+            <svg aria-hidden="true"><use href="#i-plus" /></svg>Record place
+          </button>
+        </div>
+        <p class="zone-status" id="placeStatus" data-tone="neutral" role="status" aria-live="polite"></p>
+        <ul class="zones" id="placeList" hidden></ul>
+
+        <form class="zone-form" id="placeForm" novalidate hidden>
+          <p class="zone-form-hint">Keep the device at the place. The tracker listens to the Wi-Fi networks around it for about a minute.</p>
+          <label class="field">
+            <span class="field-label">Name</span>
+            <input id="placeName" type="text" maxlength="23" autocomplete="off" placeholder="Home, Classroom…">
+          </label>
+          <div class="segmented" id="placePos" role="radiogroup" aria-label="Position of this place">
+            <button type="button" role="radio" aria-checked="true" class="is-active" data-pos="gps">Device GPS</button>
+            <button type="button" role="radio" aria-checked="false" data-pos="map">Pick on map</button>
+          </div>
+          <p class="zone-form-hint" id="placePosHint"></p>
+          <div class="survey">
+            <div class="dp-progress" aria-hidden="true"><span id="placeProgress"></span></div>
+            <p class="zone-form-hint" id="placeProgressText" aria-live="polite">Listening…</p>
+          </div>
+          <div class="zone-form-actions">
+            <span></span>
+            <div class="zone-form-buttons">
+              <button class="btn btn-secondary btn-sm" id="placeCancel" type="button">Cancel</button>
+              <button class="btn btn-primary btn-sm" id="placeSave" type="submit" disabled>Save place</button>
+            </div>
+          </div>
+        </form>
+        <p class="zone-note">Used when GPS cannot see the sky (indoors). "At" is shown only for a confident match; otherwise "Near", or nothing.</p>
+      </section>
+
+      <section class="panel-section" aria-labelledby="historyTitle">
+        <div class="section-head">
+          <h2 class="section-title" id="historyTitle">Location history</h2>
           <span class="count" id="historyCount"></span>
         </div>
+        <div class="history-days" role="group" aria-label="Choose the day shown on the map">
+          <button class="day-chip is-active" type="button" data-day="live" aria-pressed="true">Last 24 h</button>
+          <button class="day-chip" type="button" data-day="0" aria-pressed="false">Today</button>
+          <button class="day-chip" type="button" data-day="1" aria-pressed="false">Yesterday</button>
+          <label class="day-picker" title="Pick a date">
+            <svg aria-hidden="true"><use href="#i-calendar" /></svg>
+            <span class="visually-hidden">Pick a date</span>
+            <input id="historyDate" type="date">
+          </label>
+        </div>
+        <p class="history-summary" id="historySummary" aria-live="polite"></p>
         <ol class="history" id="historyList"></ol>
       </section>
 
@@ -244,6 +409,58 @@
       </details>
     </aside>
   </main>
+  <dialog class="settings" id="settingsDialog" aria-labelledby="settingsTitle">
+    <form method="dialog" class="settings-card">
+      <div class="settings-head">
+        <h2 id="settingsTitle">Settings</h2>
+        <button class="icon-btn" value="close" aria-label="Close settings" title="Close">✕</button>
+      </div>
+
+      <div class="setting-row" id="settingAlerts" hidden>
+        <div>
+          <strong>Browser alerts</strong>
+          <span>SOS, safe-zone and back-online alerts while this tab is in the background.</span>
+        </div>
+        <button class="btn btn-secondary btn-sm" id="btnNotify" type="button">
+          <svg aria-hidden="true"><use href="#i-bell" /></svg><span id="btnNotifyText">Enable</span>
+        </button>
+      </div>
+
+      <div class="setting-row" id="settingRetention">
+        <div>
+          <strong>Keep location history</strong>
+          <span>Older points are deleted automatically when a guardian opens the dashboard. Shared by all guardians.</span>
+        </div>
+        <select id="historyDays" class="setting-select" aria-label="Keep location history for">
+          <option value="7">7 days</option>
+          <option value="30">30 days</option>
+          <option value="90">90 days</option>
+          <option value="365">1 year</option>
+          <option value="0">Forever</option>
+        </select>
+      </div>
+
+      <div class="setting-row">
+        <div>
+          <strong>Delete all location history</strong>
+          <span>Removes every stored point. The live position and safe zones are kept.</span>
+        </div>
+        <button class="btn btn-secondary btn-sm btn-danger-text" id="btnPurgeHistory" type="button">Delete</button>
+      </div>
+
+      <div class="setting-row" id="settingDev">
+        <div>
+          <strong>Developer mode</strong>
+          <span>Adds a "Device check" page that explains, in simple words, how the location reaches you, whether SOS is ready, and the device's health. Saved in this browser only.</span>
+          <a class="settings-link" id="devPageLink" href="developer.html" hidden>Open the developer page →</a>
+        </div>
+        <label class="switch" title="Developer mode">
+          <input type="checkbox" id="devModeToggle" aria-label="Developer mode">
+          <span class="switch-track"></span>
+        </label>
+      </div>
+    </form>
+  </dialog>
 </body>
 
 </html>

@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Device Check</title>
+  <meta name="description" content="Developer view: how the Guardian Beacon's location reaches you, SOS readiness and device health in plain language." />
+  <meta name="theme-color" content="#0f1318" />
+  <meta name="robots" content="noindex" />
+
+  <script>
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem("guardian_beacon_theme"); } catch (e) {}
+      var dark = saved ? saved === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+    })();
+  </script>
+
+  <!-- If the app script fails to start (for example a stale cached file after
+       an update), say so instead of staying on "Connecting" forever. -->
+  <script>
+    window.addEventListener("load", function () {
+      setTimeout(function () {
+        if (window.__appStarted) return;
+        var box = document.createElement("div");
+        box.className = "load-error";
+        box.setAttribute("role", "alert");
+        box.textContent = "The page did not start. Press Ctrl+Shift+R (hard refresh) to load the latest version. If it keeps happening, check your internet connection.";
+        document.body.appendChild(box);
+      }, 8000);
+    });
+  </script>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/style.css" />
+
+  <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+  <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+  <script type="module" src="js/developer.js"></script>
+</head>
+
+<body class="devpage">
+  <header class="app-bar">
+    <div class="brand">
+      <a class="btn btn-ghost btn-sm" href="./" id="backLink">← Dashboard</a>
+      <div class="brand-text">
+        <span class="brand-name">Device check</span>
+        <span class="brand-sub">Developer view</span>
+      </div>
+    </div>
+    <div class="app-bar-actions">
+      <span class="status-chip" id="connPill" data-state="connecting" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="connText">Connecting</span>
+      </span>
+    </div>
+  </header>
+
+  <main class="dp-main" id="dpMain">
+    <p class="dp-blocked" id="dpBlocked" hidden></p>
+
+    <!-- Overall verdict -->
+    <section class="dp-card dp-verdict" id="dpVerdict" data-tone="neutral" aria-live="polite">
+      <div class="dp-verdict-icon" aria-hidden="true"></div>
+      <div>
+        <h1 id="dpVerdictTitle">Waiting for the device…</h1>
+        <p id="dpVerdictText">The first update usually arrives within a few seconds.</p>
+        <ul class="dp-issues" id="dpIssues"></ul>
+      </div>
+    </section>
+
+    <!-- How the location reaches you -->
+    <section class="dp-card">
+      <div class="dp-card-head">
+        <h2>How your child's location reaches you</h2>
+        <p>Six steps, every second. Tap a step to see what it does.</p>
+      </div>
+      <ol class="dp-flow" id="dpFlow" role="list"></ol>
+      <div class="dp-explain" id="dpExplain" aria-live="polite"></div>
+      <p class="dp-side">
+        <strong>Where does the mobile network (SIM) fit in?</strong>
+        The SIM is used only for emergencies today: the SOS text message, the SOS phone call and the safe-zone text.
+        The location itself comes from satellites, and it travels to you over Wi-Fi.
+      </p>
+    </section>
+
+    <div class="dp-grid">
+      <!-- SOS readiness -->
+      <section class="dp-card">
+        <div class="dp-card-head">
+          <h2>Emergency (SOS) readiness</h2>
+          <p>What happens when the button is held for 1 second.</p>
+        </div>
+        <ul class="dp-checks" id="dpSosChecks"></ul>
+        <p class="dp-summary" id="dpSosVerdict"></p>
+        <h3 class="dp-sub">Last SOS</h3>
+        <ol class="dp-timeline" id="dpSosTimeline"></ol>
+        <p class="dp-note" id="dpSosReason"></p>
+      </section>
+
+      <!-- Location quality -->
+      <section class="dp-card">
+        <div class="dp-card-head">
+          <h2>Location quality</h2>
+          <p>How sure the device is about where it is.</p>
+        </div>
+        <div class="dp-big">
+          <span class="dp-big-value" id="dpAccuracy">—</span>
+          <span class="dp-big-label" id="dpAccuracyLabel">accuracy</span>
+        </div>
+        <div class="dp-meter-row">
+          <span>Satellite signal</span>
+          <div class="dp-bars" id="dpSignalBars" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+          <strong id="dpSignalText">—</strong>
+        </div>
+        <div id="dpSystems"></div>
+        <ul class="dp-facts" id="dpLocFacts"></ul>
+      </section>
+
+      <!-- Connection -->
+      <section class="dp-card">
+        <div class="dp-card-head">
+          <h2>Connection</h2>
+          <p>How fast updates reach this screen.</p>
+        </div>
+        <div class="dp-big">
+          <span class="dp-big-value" id="dpEvery">—</span>
+          <span class="dp-big-label">between updates</span>
+        </div>
+        <div class="dp-meter-row">
+          <span>Wi-Fi signal</span>
+          <div class="dp-bars" id="dpWifiBars" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+          <strong id="dpWifiText">—</strong>
+        </div>
+        <ul class="dp-facts" id="dpConnFacts"></ul>
+      </section>
+
+      <!-- Power and device -->
+      <section class="dp-card">
+        <div class="dp-card-head">
+          <h2>Power and device</h2>
+          <p>Battery and the health of the device itself.</p>
+        </div>
+        <div class="dp-big">
+          <span class="dp-big-value" id="dpBattery">—</span>
+          <span class="dp-big-label" id="dpBatteryLabel">battery</span>
+        </div>
+        <div class="dp-progress" aria-hidden="true"><span id="dpBatteryBar"></span></div>
+        <ul class="dp-facts" id="dpDeviceFacts"></ul>
+      </section>
+    </div>
+
+    <!-- Technical details -->
+    <section class="dp-card">
+      <details class="dp-tech">
+        <summary>Technical details (for developers)</summary>
+        <h3 class="dp-sub">Update timing</h3>
+        <p class="dp-note" id="dpTimingSummary">Waiting for updates…</p>
+        <ul class="dp-mono" id="dpTiming"></ul>
+        <h3 class="dp-sub">Nearby Wi-Fi (last scan)</h3>
+        <ul class="dp-mono" id="dpWifi"></ul>
+        <h3 class="dp-sub">Wi-Fi place match scores (lower distance = closer)</h3>
+        <ul class="dp-mono" id="dpWifiScores"></ul>
+        <h3 class="dp-sub">All reported values</h3>
+        <dl class="diag" id="dpAll"></dl>
+        <h3 class="dp-sub">Raw live record</h3>
+        <pre class="dp-pre" id="dpRawLive">null</pre>
+        <h3 class="dp-sub">Last SOS record</h3>
+        <pre class="dp-pre" id="dpRawSos">null</pre>
+        <h3 class="dp-sub">Last safe-zone alert record</h3>
+        <pre class="dp-pre" id="dpRawZone">null</pre>
+      </details>
+    </section>
+  </main>
+</body>
+
+</html>
